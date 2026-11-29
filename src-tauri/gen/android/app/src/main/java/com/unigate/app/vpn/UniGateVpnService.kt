@@ -550,16 +550,26 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
             override fun onAvailable(network: Network) {
                 defaultNetwork = network
                 runCatching { setUnderlyingNetworks(arrayOf(network)) }
+                // onLinkPropertiesChanged для уже существовавшей сети может не прийти
+                // (LTE обычно доступно ещё до потери Wi-Fi), поэтому отдаём интерфейс
+                // слушателю сразу, иначе ядро останется без default-интерфейса.
+                connectivity.getLinkProperties(network)?.let { properties ->
+                    updateDefaultInterface(network, properties)
+                }
             }
 
             override fun onCapabilitiesChanged(
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
-                if (defaultNetwork == network &&
-                    !networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                ) {
+                if (defaultNetwork != network) return
+                if (!networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
                     clearDefaultInterface(listener)
+                    return
+                }
+                // Часть прошивок присылает capabilities раньше link properties.
+                connectivity.getLinkProperties(network)?.let { properties ->
+                    updateDefaultInterface(network, properties)
                 }
             }
 
@@ -571,7 +581,15 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
 
             override fun onLost(network: Network) {
                 if (defaultNetwork != network) return
-                clearDefaultInterface(listener)
+                // При переключении Wi-Fi -> LTE другая сеть уже поднята: переходим на неё,
+                // иначе слушатель получит "" и ядро не сможет диалать.
+                val fallback = findUnderlyingNetwork()?.takeIf { it != network }
+                val fallbackProperties = fallback?.let { connectivity.getLinkProperties(it) }
+                if (fallback != null && fallbackProperties != null) {
+                    updateDefaultInterface(fallback, fallbackProperties)
+                } else {
+                    clearDefaultInterface(listener)
+                }
             }
         }
         defaultNetworkCallback = callback
