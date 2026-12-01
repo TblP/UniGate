@@ -33,6 +33,7 @@ class StartVpnArgs {
     var xrayConfig: String? = null
     var profileName: String = "UniGate"
     var includePackages: List<String> = emptyList()
+    var ruBypassRequested: Boolean = false
     var excludePackages: List<String> = emptyList()
 }
 
@@ -43,6 +44,43 @@ class LanguageArgs {
 
 @TauriPlugin
 class VpnPlugin(private val activity: Activity) : Plugin(activity) {
+    @Command
+    fun shareDiagnostics(invoke: Invoke) {
+        Thread {
+            runCatching {
+                VpnDiagnostics.pruneExports(activity)
+                val snapshot = VpnDiagnostics.snapshot(activity)
+                if (snapshot.isBlank()) return@runCatching null
+                val directory = VpnDiagnostics.exportDirectory(activity)
+                directory.mkdirs()
+                val file = java.io.File.createTempFile("unigate-vpn-", ".txt", directory)
+                try {
+                    file.writeText(snapshot)
+                } catch (error: Exception) {
+                    file.delete()
+                    throw error
+                }
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    activity, "${activity.packageName}.fileprovider", file,
+                )
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = android.content.ClipData.newRawUri("UniGate VPN", uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }.onSuccess { share ->
+                if (share == null) {
+                    invoke.resolve(JSObject().apply { put("shared", false) })
+                } else activity.runOnUiThread {
+                    runCatching { activity.startActivity(Intent.createChooser(share, null)) }
+                        .onSuccess { invoke.resolve(JSObject().apply { put("shared", true) }) }
+                        .onFailure { invoke.reject("Could not open Android share sheet") }
+                }
+            }.onFailure { invoke.reject("Could not prepare VPN diagnostics") }
+        }.start()
+    }
+
     @Volatile
     private var cachedApps: List<Triple<String, String, String>>? = null
 
@@ -181,6 +219,7 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
                 args.profileName,
                 args.includePackages,
                 args.excludePackages,
+                args.ruBypassRequested,
             )
             VpnQuickControl.setShouldReconnect(activity, true)
             val startToken = UniGateVpnService.beginStart()
@@ -191,6 +230,7 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
                 putExtra(UniGateVpnService.EXTRA_XRAY_CONFIG, args.xrayConfig)
                 putExtra(UniGateVpnService.EXTRA_PROFILE_NAME, args.profileName)
                 putExtra(UniGateVpnService.EXTRA_START_TOKEN, startToken)
+                putExtra(UniGateVpnService.EXTRA_RU_BYPASS, args.ruBypassRequested)
                 putStringArrayListExtra(
                     UniGateVpnService.EXTRA_INCLUDE_PACKAGES,
                     ArrayList(args.includePackages),

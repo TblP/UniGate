@@ -58,6 +58,19 @@ pub async fn request_android_widget(app: tauri::AppHandle) -> Result<bool, Strin
     }
 }
 
+#[tauri::command]
+pub async fn share_android_diagnostics(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(mobile)]
+    {
+        crate::connection::share_diagnostics(app).await
+    }
+    #[cfg(desktop)]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
 /// Запускает sidecar `sing-box version` и возвращает первую строку вывода.
 #[tauri::command]
 #[cfg(desktop)]

@@ -641,8 +641,24 @@ function MobileSettings() {
   const coreError = useAppStore((state) => state.coreError);
   const updateSettings = useAppStore((state) => state.updateSettings);
   const [integrationMessage, setIntegrationMessage] = useState<string | null>(null);
+  const [diagnosticsMessage, setDiagnosticsMessage] = useState<string | null>(null);
+  const [sharingDiagnostics, setSharingDiagnostics] = useState(false);
 
   if (!settings) return <div className="mobile-loading">{t("common.loading")}</div>;
+
+  const shareDiagnostics = async () => {
+    setSharingDiagnostics(true);
+    setDiagnosticsMessage(null);
+    try {
+      if (!(await ipc.shareAndroidDiagnostics())) {
+        setDiagnosticsMessage(t("settings.diagnosticsEmpty"));
+      }
+    } catch {
+      setDiagnosticsMessage(t("settings.diagnosticsError"));
+    } finally {
+      setSharingDiagnostics(false);
+    }
+  };
 
   const requestWidget = async () => {
     setIntegrationMessage(null);
@@ -737,6 +753,19 @@ function MobileSettings() {
         {integrationMessage && (
           <p className="mobile-native-message">{integrationMessage}</p>
         )}
+      </section>
+
+      <section className="mobile-card">
+        <div className="mobile-native-feature">
+          <span>
+            <strong>{t("settings.diagnostics")}</strong>
+            <small>{t("settings.diagnosticsDescription")}</small>
+          </span>
+          <button disabled={sharingDiagnostics} onClick={() => void shareDiagnostics()}>
+            {t("settings.diagnosticsShare")}
+          </button>
+        </div>
+        {diagnosticsMessage && <p className="mobile-native-message">{diagnosticsMessage}</p>}
       </section>
 
       <section className="mobile-card mobile-about-card">

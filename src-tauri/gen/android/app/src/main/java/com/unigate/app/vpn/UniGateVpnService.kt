@@ -63,6 +63,8 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
         const val EXTRA_XRAY_CONFIG = "xrayConfig"
         const val EXTRA_PROFILE_NAME = "profileName"
         const val EXTRA_INCLUDE_PACKAGES = "includePackages"
+        const val EXTRA_RU_BYPASS = "ruBypassRequested"
+        const val EXTRA_DIAGNOSTIC_QUICK_START = "diagnosticQuickStart"
         const val EXTRA_EXCLUDE_PACKAGES = "excludePackages"
         const val EXTRA_START_TOKEN = "startToken"
 
@@ -120,6 +122,10 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
     private var commandServer: CommandServer? = null
     @Volatile
     private var requireAllowedPackages = false
+    private var diagnostics: Pair<io.nekohasekai.libbox.CommandClient, VpnDiagnosticObserver>? = null
+    private val diagnosticHandler = Handler(Looper.getMainLooper())
+    private val startGeneration = java.util.concurrent.atomic.AtomicLong()
+    private var lastDiagnosticNetwork: Pair<Network, String>? = null
     private var tunnel: ParcelFileDescriptor? = null
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var defaultInterfaceListener: InterfaceUpdateListener? = null
@@ -130,6 +136,7 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            VpnDiagnostics.record(this, "vpn_stop_requested")
             VpnQuickControl.setShouldReconnect(this, false)
             stopVpn()
             return START_NOT_STICKY
@@ -146,6 +153,14 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
         )
         val saved = if (restoreRequested) VpnQuickControl.savedConnection(this) else null
         val config = explicitConfig?.takeIf { it.isNotBlank() } ?: saved?.config
+        val startSource = when {
+            saved != null -> if (alwaysOnRequested) "always_on" else "system_restore"
+            intent?.getBooleanExtra(EXTRA_DIAGNOSTIC_QUICK_START, false) == true -> "quick_control"
+            else -> "app"
+        }
+        val ruRequested = if (intent?.hasExtra(EXTRA_RU_BYPASS) == true) {
+            intent.getBooleanExtra(EXTRA_RU_BYPASS, false)
+        } else saved?.ruBypassRequested
         val xrayConfig = if (explicitConfig != null) {
             intent?.getStringExtra(EXTRA_XRAY_CONFIG)
         } else {
@@ -157,6 +172,7 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
             saved?.awgConfig
         }
         if (config.isNullOrBlank()) {
+            if (restoreRequested) VpnDiagnostics.record(this, "vpn_restore_skipped reason=no_saved_config")
             liveState = VpnQuickControl.State.OFF
             VpnQuickControl.setState(this, VpnQuickControl.State.OFF)
             stopSelf(startId)
@@ -175,24 +191,36 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
         val excludePackages =
             intent?.getStringArrayListExtra(EXTRA_EXCLUDE_PACKAGES) ?: saved?.excludePackages.orEmpty()
         VpnQuickControl.setShouldReconnect(this, true)
+        val generation = startGeneration.incrementAndGet()
 
         Thread {
-            runCatching {
-                startVpn(config, awgConfig, xrayConfig, includePackages, excludePackages)
-            }.onSuccess {
-                finishStart(startToken, null)
-                liveState = VpnQuickControl.State.ON
-                VpnQuickControl.setState(this, VpnQuickControl.State.ON)
-                showForeground(UiLanguage.text(this, com.unigate.app.R.string.vpn_connected))
-            }.onFailure {
-                val error = it.diagnosticMessage()
-                Log.e("UniGateVpnService", "VPN startup failed", it)
-                finishStart(startToken, error)
-                liveState = VpnQuickControl.State.OFF
-                VpnQuickControl.setShouldReconnect(this, false)
-                VpnQuickControl.setState(this, VpnQuickControl.State.OFF)
-                showForeground(UiLanguage.text(this, com.unigate.app.R.string.vpn_error, error))
-                stopVpn()
+            synchronized(this) {
+                if (startGeneration.get() != generation) {
+                    finishStart(startToken, UiLanguage.text(this, R.string.vpn_replaced))
+                    return@Thread
+                }
+                VpnDiagnostics.pruneExportsOnStart(this)
+                VpnDiagnostics.record(this, "vpn_start source=$startSource")
+                runCatching {
+                    startVpn(config, awgConfig, xrayConfig, includePackages, excludePackages, ruRequested)
+                }.onSuccess {
+                    VpnDiagnostics.record(this, "vpn_started")
+                    finishStart(startToken, null)
+                    liveState = VpnQuickControl.State.ON
+                    VpnQuickControl.setState(this, VpnQuickControl.State.ON)
+                    showForeground(UiLanguage.text(this, com.unigate.app.R.string.vpn_connected))
+                }.onFailure {
+                    val error = it.diagnosticMessage()
+                    val category = engineFailure(error)?.name?.lowercase() ?: "startup"
+                    VpnDiagnostics.record(this, "vpn_start_failed category=$category")
+                    Log.e("UniGateVpnService", "VPN startup failed", it)
+                    finishStart(startToken, error)
+                    liveState = VpnQuickControl.State.OFF
+                    VpnQuickControl.setShouldReconnect(this, false)
+                    VpnQuickControl.setState(this, VpnQuickControl.State.OFF)
+                    showForeground(UiLanguage.text(this, com.unigate.app.R.string.vpn_error, error))
+                    stopVpn()
+                }
             }
         }.start()
         return START_STICKY
@@ -212,13 +240,13 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
         else "${current.javaClass.simpleName}: $message"
     }
 
-    @Synchronized
     private fun startVpn(
         config: String,
         awgConfig: String?,
         xrayConfig: String?,
         includePackages: List<String>,
         excludePackages: List<String>,
+        ruRequested: Boolean?,
     ) {
         closeCore()
         requireAllowedPackages = includePackages.isNotEmpty()
@@ -228,6 +256,9 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
             emptyList()
         }
         val localConfig = VpnLocalConfig.prepare(config, !awgConfig.isNullOrBlank(), checkedPackages)
+        runCatching { ruDiagnostic(localConfig.json, ruRequested) }.onSuccess {
+            VpnDiagnostics.record(this, it)
+        }
         if (!xrayConfig.isNullOrBlank()) {
             Xraybridge.start(xrayConfig, object : XrayProtector {
                 override fun protect(fd: Long): Boolean =
@@ -259,6 +290,47 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
         }
         server.startOrReloadService(localConfig.json, overrideOptions)
         trafficSecret = localConfig.clashSecret
+        startDiagnostics(server)
+    }
+
+    private fun startDiagnostics(server: CommandServer, attempt: Int = 0) {
+        Thread {
+            fun unavailable() {
+                VpnDiagnostics.record(this, "diagnostics_stream_unavailable")
+                if (attempt < 3) {
+                    diagnosticHandler.postDelayed(
+                        { startDiagnostics(server, attempt + 1) },
+                        2_000L shl attempt,
+                    )
+                }
+            }
+            val observer = VpnDiagnosticObserver(applicationContext, ::unavailable)
+            val client = io.nekohasekai.libbox.CommandClient(
+                observer,
+                io.nekohasekai.libbox.CommandClientOptions().apply {
+                    statusInterval = 30_000_000_000L // libbox uses nanoseconds.
+                    addCommand(Libbox.CommandStatus)
+                    addCommand(Libbox.CommandLog)
+                },
+            )
+            synchronized(this) {
+                if (commandServer !== server) return@Thread
+                closeDiagnostics()
+                diagnostics = client to observer
+            }
+            runCatching { client.connect() }.onFailure { observer.disconnected(null) }
+            synchronized(this) {
+                if (diagnostics?.first !== client) runCatching { client.disconnect() }
+            }
+        }.start()
+    }
+
+    private fun closeDiagnostics() {
+        diagnostics?.let { (client, observer) ->
+            observer.close()
+            runCatching { client.disconnect() }
+        }
+        diagnostics = null
     }
 
     private fun setupLibbox() {
@@ -306,6 +378,7 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
 
     @Synchronized
     private fun stopVpn() {
+        startGeneration.incrementAndGet()
         closeCore()
         liveState = VpnQuickControl.State.OFF
         VpnQuickControl.setState(this, VpnQuickControl.State.OFF)
@@ -315,6 +388,8 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
 
     private fun closeCore() {
         trafficSecret = null
+        closeDiagnostics()
+        if (commandServer != null || tunnel != null) VpnDiagnostics.record(this, "vpn_core_closing")
         runCatching { commandServer?.closeService() }
         runCatching { commandServer?.close() }
         commandServer = null
@@ -326,17 +401,23 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
         defaultNetworkCallback = null
         defaultInterfaceListener = null
         defaultNetwork = null
+        lastDiagnosticNetwork = null
         runCatching { setUnderlyingNetworks(null) }
     }
 
     override fun onDestroy() {
-        closeCore()
-        liveState = VpnQuickControl.State.OFF
-        VpnQuickControl.setState(this, VpnQuickControl.State.OFF)
+        synchronized(this) {
+            startGeneration.incrementAndGet()
+            VpnDiagnostics.record(this, "vpn_service_destroyed")
+            closeCore()
+            liveState = VpnQuickControl.State.OFF
+            VpnQuickControl.setState(this, VpnQuickControl.State.OFF)
+        }
         super.onDestroy()
     }
 
     override fun onRevoke() {
+        VpnDiagnostics.record(this, "vpn_permission_revoked")
         VpnQuickControl.setShouldReconnect(this, false)
         stopVpn()
         super.onRevoke()
@@ -393,6 +474,7 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
         val descriptor = builder.establish()
             ?: error("Android refused to establish the VPN interface")
         tunnel = descriptor
+        VpnDiagnostics.record(this, "tun_opened")
         return descriptor.fd
     }
 
@@ -631,6 +713,18 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
             defaultNetwork = network
             runCatching { setUnderlyingNetworks(arrayOf(network)) }
             defaultInterfaceListener?.updateDefaultInterface(name, index, false, false)
+            val capabilities = connectivity.getNetworkCapabilities(network)
+            val transport = when {
+                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "cellular"
+                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
+                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ethernet"
+                else -> "other"
+            }
+            val current = network to transport
+            if (current != lastDiagnosticNetwork) {
+                lastDiagnosticNetwork = current
+                VpnDiagnostics.record(this, "underlying_network transport=$transport")
+            }
         }
     }
 
@@ -638,6 +732,8 @@ class UniGateVpnService : VpnService(), PlatformInterface, CommandServerHandler 
         defaultNetwork = null
         runCatching { setUnderlyingNetworks(emptyArray()) }
         listener.updateDefaultInterface("", -1, false, false)
+        lastDiagnosticNetwork = null
+        VpnDiagnostics.record(this, "underlying_network transport=none")
     }
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {

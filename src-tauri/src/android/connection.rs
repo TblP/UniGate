@@ -31,6 +31,7 @@ struct StartRequest {
     config: String,
     awg_config: Option<String>,
     xray_config: Option<String>,
+    ru_bypass_requested: bool,
     profile_name: String,
     include_packages: Vec<String>,
     exclude_packages: Vec<String>,
@@ -179,6 +180,20 @@ pub async fn request_widget(app: AppHandle) -> Result<bool, String> {
         .map_err(|error| format!("Не удалось добавить виджет UniGate: {error}"))
 }
 
+pub async fn share_diagnostics(app: AppHandle) -> Result<bool, String> {
+    #[derive(Deserialize)]
+    struct ShareResponse {
+        shared: bool,
+    }
+
+    app.state::<VpnPlugin<tauri::Wry>>()
+        .0
+        .run_mobile_plugin_async::<ShareResponse>("shareDiagnostics", ())
+        .await
+        .map(|response| response.shared)
+        .map_err(|error| error.to_string())
+}
+
 fn looks_like_android_package(value: &str) -> bool {
     value.contains('.') && !value.to_ascii_lowercase().ends_with(".exe")
 }
@@ -323,6 +338,7 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
         config,
         awg_config,
         xray_config,
+        ru_bypass_requested: routing.bypass_ru,
         profile_name: profile.name,
         include_packages,
         exclude_packages,

@@ -99,4 +99,6 @@ export const ipc = {
   /** Просит Android-лаунчер закрепить домашний виджет UniGate. */
   requestAndroidWidget: () =>
     invoke<boolean>("request_android_widget"),
+  shareAndroidDiagnostics: () =>
+    invoke<boolean>("share_android_diagnostics"),
 };

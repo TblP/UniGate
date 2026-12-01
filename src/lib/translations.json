@@ -1,5 +1,10 @@
 {
   "ru": {
+    "settings.diagnostics": "Журнал VPN",
+    "settings.diagnosticsDescription": "Локальные события за последние 24 часа",
+    "settings.diagnosticsShare": "Поделиться",
+    "settings.diagnosticsEmpty": "В журнале пока нет записей.",
+    "settings.diagnosticsError": "Не удалось поделиться журналом VPN.",
     "subscriptions.qrHttpsRequired": "В QR-коде должна быть HTTPS-ссылка подписки.",
     "vpn.proxy": "Прокси", "vpn.importMode": "Добавить VPN", "subscriptions.skipped": "пропущено: {count}", "subscriptions.confirmDelete": "Удалить подписку «{name}» и её серверы?",
     "profiles.scanQr": "Сканировать QR", "profiles.qrScanError": "Не удалось прочитать QR-код. Проверьте доступ к камере или вставьте ссылку вручную.",
@@ -16,6 +21,11 @@
     "units.byte": "Б", "units.kilobyte": "КБ", "units.megabyte": "МБ", "units.gigabyte": "ГБ", "units.terabyte": "ТБ", "units.perSecond": "{value}/с", "mobile.openMenu": "Открыть меню", "mobile.closeMenu": "Закрыть меню", "mobile.vpnForAndroid": "VPN для Android", "errors.core": "Не удалось запустить ядро", "errors.connection": "Не удалось подключиться", "errors.import": "Не удалось импортировать профиль", "errors.subscription": "Не удалось обновить подписку", "errors.export": "Не удалось экспортировать профиль", "errors.apps": "Не удалось загрузить приложения", "errors.integration": "Не удалось выполнить действие Android"
   },
   "en": {
+    "settings.diagnostics": "VPN diagnostics",
+    "settings.diagnosticsDescription": "Local events from the last 24 hours",
+    "settings.diagnosticsShare": "Share",
+    "settings.diagnosticsEmpty": "There are no diagnostic events yet.",
+    "settings.diagnosticsError": "Could not share the VPN diagnostics.",
     "subscriptions.qrHttpsRequired": "The QR code must contain an HTTPS subscription URL.",
     "vpn.proxy": "Proxy", "vpn.importMode": "Add VPN", "subscriptions.skipped": "skipped: {count}", "subscriptions.confirmDelete": "Delete the subscription “{name}” and its servers?",
     "profiles.scanQr": "Scan QR", "profiles.qrScanError": "Could not scan the QR code. Check camera access or paste the link manually.",

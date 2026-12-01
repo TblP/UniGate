@@ -17,6 +17,7 @@ object VpnQuickControl {
         val profileName: String,
         val includePackages: List<String>,
         val excludePackages: List<String>,
+        val ruBypassRequested: Boolean?,
     )
 
     enum class State {
@@ -37,6 +38,7 @@ object VpnQuickControl {
     private const val KEY_EXCLUDE_PACKAGES = "exclude_packages"
     private const val KEY_STATE = "state"
     private const val KEY_SHOULD_RECONNECT = "should_reconnect"
+    private const val KEY_RU_BYPASS = "ru_bypass_requested"
 
     fun saveConnection(
         context: Context,
@@ -46,6 +48,7 @@ object VpnQuickControl {
         profileName: String,
         includePackages: List<String>,
         excludePackages: List<String>,
+        ruBypassRequested: Boolean,
     ) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
@@ -55,6 +58,7 @@ object VpnQuickControl {
             .putString(KEY_PROFILE_NAME, profileName)
             .putStringSet(KEY_INCLUDE_PACKAGES, includePackages.toSet())
             .putStringSet(KEY_EXCLUDE_PACKAGES, excludePackages.toSet())
+            .putBoolean(KEY_RU_BYPASS, ruBypassRequested)
             .apply()
     }
 
@@ -73,6 +77,7 @@ object VpnQuickControl {
             profileName = prefs.getString(KEY_PROFILE_NAME, "UniGate").orEmpty().ifBlank { "UniGate" },
             includePackages = prefs.getStringSet(KEY_INCLUDE_PACKAGES, emptySet()).orEmpty().toList(),
             excludePackages = prefs.getStringSet(KEY_EXCLUDE_PACKAGES, emptySet()).orEmpty().toList(),
+            ruBypassRequested = if (prefs.contains(KEY_RU_BYPASS)) prefs.getBoolean(KEY_RU_BYPASS, false) else null,
         )
     }
 
@@ -119,6 +124,8 @@ object VpnQuickControl {
             putExtra(UniGateVpnService.EXTRA_XRAY_CONFIG, connection.xrayConfig)
             putExtra(UniGateVpnService.EXTRA_PROFILE_NAME, connection.profileName)
             putExtra(UniGateVpnService.EXTRA_START_TOKEN, UniGateVpnService.beginStart())
+            putExtra(UniGateVpnService.EXTRA_DIAGNOSTIC_QUICK_START, true)
+            connection.ruBypassRequested?.let { putExtra(UniGateVpnService.EXTRA_RU_BYPASS, it) }
             putStringArrayListExtra(
                 UniGateVpnService.EXTRA_INCLUDE_PACKAGES,
                 ArrayList(connection.includePackages),
