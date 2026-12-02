@@ -23,4 +23,5 @@
     <string name="vpn_geoip_failed">Не удалось подготовить geoip-ru.srs</string>
     <string name="vpn_apps_failed">Не удалось получить список приложений</string>
     <string name="vpn_start_failed">Не удалось запустить Android VPN</string>
+    <string name="vpn_stop_unconfirmed">Не удалось подтвердить отключение VPN</string>
 </resources>

@@ -26,8 +26,12 @@ import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.io.File
 
+/** Upper bound for a stop acknowledgement. A blocked start may hold the core worker. */
+private const val STOP_CONFIRM_TIMEOUT_MS = 45_000L
+
 @InvokeArg
 class StartVpnArgs {
+
     lateinit var config: String
     var awgConfig: String? = null
     var xrayConfig: String? = null
@@ -211,16 +215,9 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
     private fun startService(invoke: Invoke) {
         try {
             val args = invoke.parseArgs(StartVpnArgs::class.java)
-            VpnQuickControl.saveConnection(
-                activity,
-                args.config,
-                args.awgConfig,
-                args.xrayConfig,
-                args.profileName,
-                args.includePackages,
-                args.excludePackages,
-                args.ruBypassRequested,
-            )
+            // The connection is recorded by the service, and only once the core is up.
+            // Saving it here would let a failed replacement destroy the last good
+            // profile that quick controls and sticky restore replay.
             VpnQuickControl.setShouldReconnect(activity, true)
             val startToken = UniGateVpnService.beginStart()
             val intent = Intent(activity, UniGateVpnService::class.java).apply {
@@ -257,12 +254,31 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun stop(invoke: Invoke) {
-        activity.startService(
-            Intent(activity, UniGateVpnService::class.java).apply {
-                action = UniGateVpnService.ACTION_STOP
-            },
-        )
-        invoke.resolve()
+        // The stop is only reported as done once the service confirms that the core was
+        // torn down. A timeout (or a newer start replacing the session) rejects with a
+        // fixed message: the caller must not publish a confirmed Disconnected.
+        val stopToken = UniGateVpnService.beginStop()
+        try {
+            activity.startService(
+                Intent(activity, UniGateVpnService::class.java).apply {
+                    action = UniGateVpnService.ACTION_STOP
+                    putExtra(UniGateVpnService.EXTRA_STOP_TOKEN, stopToken)
+                },
+            )
+        } catch (error: Exception) {
+            invoke.reject(
+                UiLanguage.text(activity, com.unigate.app.R.string.vpn_stop_unconfirmed),
+                error,
+            )
+            return
+        }
+        Thread {
+            if (UniGateVpnService.awaitStop(stopToken, STOP_CONFIRM_TIMEOUT_MS)) {
+                invoke.resolve()
+            } else {
+                invoke.reject(UiLanguage.text(activity, com.unigate.app.R.string.vpn_stop_unconfirmed))
+            }
+        }.start()
     }
 
     private fun drawableToDataUri(drawable: Drawable): String {

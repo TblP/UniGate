@@ -57,16 +57,13 @@ internal class VpnDiagnosticObserver(
 ) : CommandClientHandler {
     private val closed = AtomicBoolean()
     private var counters: TrafficCounters? = null
-    private val lastFailures = mutableMapOf<EngineFailure, Long>()
+    private val failures = EngineFailureThrottle()
 
     override fun writeLogs(messageList: LogIterator) {
         while (!closed.get() && messageList.hasNext()) {
-            val failure = engineFailure(messageList.next().message) ?: continue
-            val now = SystemClock.elapsedRealtime()
-            val previous = lastFailures[failure]
-            if (previous == null || now - previous >= 30_000) {
-                lastFailures[failure] = now
-                VpnDiagnostics.record(context, "engine_error category=${failure.name.lowercase()}")
+            val event = engineFailureEvent(messageList.next().message) ?: continue
+            if (failures.allow(event, SystemClock.elapsedRealtime())) {
+                VpnDiagnostics.record(context, "engine_error ${event.describe()}")
             }
         }
     }

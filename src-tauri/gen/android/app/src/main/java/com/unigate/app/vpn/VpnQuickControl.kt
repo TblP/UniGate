@@ -10,16 +10,6 @@ import androidx.core.content.ContextCompat
 import com.unigate.app.MainActivity
 
 object VpnQuickControl {
-    data class SavedConnection(
-        val config: String,
-        val awgConfig: String?,
-        val xrayConfig: String?,
-        val profileName: String,
-        val includePackages: List<String>,
-        val excludePackages: List<String>,
-        val ruBypassRequested: Boolean?,
-    )
-
     enum class State {
         OFF,
         CONNECTING,
@@ -30,56 +20,19 @@ object VpnQuickControl {
     const val ACTION_DISCONNECT = "com.unigate.app.action.DISCONNECT"
     const val ACTION_TOGGLE = "com.unigate.app.action.TOGGLE"
 
-    private const val PREFS = "unigate_quick_control"
-    private const val KEY_CONFIG = "config"
-    private const val KEY_AWG_CONFIG = "awg_config"
-    private const val KEY_PROFILE_NAME = "profile_name"
-    private const val KEY_INCLUDE_PACKAGES = "include_packages"
-    private const val KEY_EXCLUDE_PACKAGES = "exclude_packages"
+    private const val PREFS = SharedPreferencesVpnConnectionStore.PREFS
     private const val KEY_STATE = "state"
     private const val KEY_SHOULD_RECONNECT = "should_reconnect"
-    private const val KEY_RU_BYPASS = "ru_bypass_requested"
 
-    fun saveConnection(
-        context: Context,
-        config: String,
-        awgConfig: String?,
-        xrayConfig: String?,
-        profileName: String,
-        includePackages: List<String>,
-        excludePackages: List<String>,
-        ruBypassRequested: Boolean,
-    ) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_CONFIG, config)
-            .putString(KEY_AWG_CONFIG, awgConfig)
-            .putString("xrayConfig", xrayConfig)
-            .putString(KEY_PROFILE_NAME, profileName)
-            .putStringSet(KEY_INCLUDE_PACKAGES, includePackages.toSet())
-            .putStringSet(KEY_EXCLUDE_PACKAGES, excludePackages.toSet())
-            .putBoolean(KEY_RU_BYPASS, ruBypassRequested)
-            .apply()
-    }
+    internal fun hasSavedConnection(context: Context): Boolean = savedConnection(context) != null
 
-    fun hasSavedConnection(context: Context): Boolean =
-        !context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_CONFIG, null)
-            .isNullOrBlank()
-
-    fun savedConnection(context: Context): SavedConnection? {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val config = prefs.getString(KEY_CONFIG, null)?.takeIf { it.isNotBlank() } ?: return null
-        return SavedConnection(
-            config = config,
-            awgConfig = prefs.getString(KEY_AWG_CONFIG, null)?.takeIf { it.isNotBlank() },
-            xrayConfig = prefs.getString("xrayConfig", null)?.takeIf { it.isNotBlank() },
-            profileName = prefs.getString(KEY_PROFILE_NAME, "UniGate").orEmpty().ifBlank { "UniGate" },
-            includePackages = prefs.getStringSet(KEY_INCLUDE_PACKAGES, emptySet()).orEmpty().toList(),
-            excludePackages = prefs.getStringSet(KEY_EXCLUDE_PACKAGES, emptySet()).orEmpty().toList(),
-            ruBypassRequested = if (prefs.contains(KEY_RU_BYPASS)) prefs.getBoolean(KEY_RU_BYPASS, false) else null,
-        )
-    }
+    /**
+     * The last connection that actually started. Persistence itself lives in
+     * [VpnConnectionPersistence] and is driven by the service, never by a start request:
+     * an attempt that fails must leave this record alone.
+     */
+    internal fun savedConnection(context: Context): VpnConnectionSnapshot? =
+        SharedPreferencesVpnConnectionStore(context).read()
 
     fun shouldReconnect(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -154,7 +107,10 @@ object VpnQuickControl {
                 action = UniGateVpnService.ACTION_STOP
             },
         )
-        setState(context, State.OFF)
+        // No optimistic OFF here: the service publishes OFF (`setState`) only after it
+        // really tore the core down. A stop that is not confirmed must keep showing the
+        // existing state, otherwise the widget/tile would claim a disconnect that the
+        // tunnel never performed.
     }
 
     fun toggle(context: Context) {

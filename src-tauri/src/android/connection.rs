@@ -5,6 +5,7 @@
 //! and runs the embedded sing-box libbox library.
 
 use crate::models::{AppMode, ConnectionState, InstalledApp, Mode, Outbound, TunStack};
+use crate::status_sync::{self, CachedState};
 use crate::{config, profiles, settings};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -15,11 +16,20 @@ const EVENT: &str = "connection-state";
 const AWG_SHIM_PORT: u16 = 2081;
 const XRAY_SHIM_PORT: u16 = 2082;
 
-pub struct Connection(pub Mutex<ConnectionState>);
+pub struct Connection {
+    /// Orders state writes together with their event emission (`emit` is
+    /// synchronous and may block, so it is never run under the state lock).
+    publish: Mutex<()>,
+    /// Cached state; locked only for the write itself and for readers.
+    state: Mutex<CachedState>,
+}
 
 impl Connection {
     pub fn new() -> Self {
-        Self(Mutex::new(ConnectionState::Disconnected))
+        Self {
+            publish: Mutex::new(()),
+            state: Mutex::new(CachedState::default()),
+        }
     }
 }
 
@@ -102,44 +112,62 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 }
 
 fn set_state(app: &AppHandle, state: ConnectionState) {
-    if let Ok(mut current) = app.state::<Connection>().0.lock() {
-        *current = state.clone();
-    }
-    let _ = app.emit(EVENT, state);
+    let _ = publish_state(app, None, state);
+}
+
+/// Writes the state and publishes the matching event as one serialized
+/// operation (see [`status_sync::publish`]).
+///
+/// `expected` is the epoch the decision was based on (`Some` for a native status
+/// answer); a write based on a stale snapshot is rejected without emitting.
+fn publish_state(app: &AppHandle, expected: Option<u64>, state: ConnectionState) -> bool {
+    let connection = app.state::<Connection>();
+    status_sync::publish(&connection.publish, &connection.state, expected, state, |state| {
+        let _ = app.emit(EVENT, state.clone());
+    })
 }
 
 #[tauri::command]
 pub async fn get_connection_state(app: AppHandle) -> ConnectionState {
-    let was_connected = is_connected(&app);
-    let native_state = app
+    let native = app
         .state::<VpnPlugin<tauri::Wry>>()
         .0
         .run_mobile_plugin_async::<StatusResponse>("status", ())
         .await
         .map(|response| response.state)
-        .unwrap_or_else(|_| {
-            if was_connected {
-                "on".into()
-            } else {
-                "off".into()
-            }
-        });
-    let state = match native_state.as_str() {
-        "on" => ConnectionState::Connected,
-        "connecting" => ConnectionState::Connecting,
-        _ => ConnectionState::Disconnected,
-    };
-    set_state(&app, state.clone());
-    if matches!(&state, ConnectionState::Connected) && !was_connected {
+        .ok();
+    let snapshot = cached_state(&app);
+    let sync = status_sync::reconcile(&snapshot, native.as_deref());
+    if !sync.apply {
+        // A local start/stop is in flight: leave its state untouched.
+        return sync.state;
+    }
+    if !publish_state(&app, Some(snapshot.epoch), sync.state.clone()) {
+        // A local start/stop wrote a newer state while the native call was in
+        // flight; report that state instead of the stale answer.
+        return cached_state(&app).state;
+    }
+    if sync.start_stats {
         crate::stats::start_polling(app);
     }
-    state
+    sync.state
+}
+
+fn cached_state(app: &AppHandle) -> CachedState {
+    app.state::<Connection>()
+        .state
+        .lock()
+        .map(|state| state.clone())
+        .unwrap_or_default()
 }
 
 pub fn is_connected(app: &AppHandle) -> bool {
     matches!(
-        app.state::<Connection>().0.lock().as_deref(),
-        Ok(ConnectionState::Connected)
+        app.state::<Connection>().state.lock().as_deref(),
+        Ok(CachedState {
+            state: ConnectionState::Connected,
+            ..
+        })
     )
 }
 
@@ -381,11 +409,18 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
 #[tauri::command]
 pub async fn disconnect(app: AppHandle) -> Result<ConnectionState, String> {
     set_state(&app, ConnectionState::Disconnecting);
-    app.state::<VpnPlugin<tauri::Wry>>()
+    if let Err(error) = app
+        .state::<VpnPlugin<tauri::Wry>>()
         .0
         .run_mobile_plugin_async::<()>("stop", ())
         .await
-        .map_err(|error| format!("Не удалось остановить Android VPN: {error}"))?;
+    {
+        // The service did not confirm the stop: the tunnel may still be up, so
+        // publish an unknown/error state instead of a confirmed Disconnected.
+        // A later status read reconciles it to the real state.
+        set_state(&app, status_sync::stop_failure_state());
+        return Err(format!("Не удалось остановить Android VPN: {error}"));
+    }
     set_state(&app, ConnectionState::Disconnected);
     Ok(ConnectionState::Disconnected)
 }

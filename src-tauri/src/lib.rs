@@ -12,6 +12,7 @@ mod models;
 mod profiles;
 mod settings;
 mod stats;
+pub mod status_sync;
 mod storage;
 mod subscriptions;
 mod sysproxy;
