@@ -38,6 +38,11 @@ object VpnQuickControl {
     private const val KEY_STATE = "state"
     private const val KEY_SHOULD_RECONNECT = "should_reconnect"
 
+    /** Фоновый поток для обновления виджетов/плитки (binder-вызовы вне main-thread). */
+    private val widgetExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "unigate-widget").apply { isDaemon = true }
+    }
+
     fun saveConnection(
         context: Context,
         config: String,
@@ -81,10 +86,14 @@ object VpnQuickControl {
             .getBoolean(KEY_SHOULD_RECONNECT, false)
 
     fun setShouldReconnect(context: Context, enabled: Boolean) {
+        // apply() вместо commit(): commit() синхронно fsync-ит ВЕСЬ prefs-файл
+        // (в нём большой config-JSON) на main-thread при каждом переключении
+        // плитки/виджета — это лаг. Флагу не нужна синхронная durability: сервис
+        // читает его позже, к этому моменту apply() уже сброшен на диск.
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_SHOULD_RECONNECT, enabled)
-            .commit()
+            .apply()
     }
 
     fun state(context: Context): State {
@@ -100,12 +109,19 @@ object VpnQuickControl {
             .edit()
             .putString(KEY_STATE, state.name)
             .apply()
-        UniGateWidgetProvider.updateAll(context)
-        UniGateCompactWidgetProvider.updateAll(context)
-        TileService.requestListeningState(
-            context,
-            ComponentName(context, UniGateTileService::class.java),
-        )
+        // Виджеты/плитка обновляются асинхронно: updateAppWidget и
+        // requestListeningState — binder-вызовы, не блокируем main-thread
+        // переключения из шторки. Состояние уже в prefs (apply() обновляет
+        // память сразу), поэтому фоновый views() прочитает актуальное значение.
+        val app = context.applicationContext
+        widgetExecutor.execute {
+            UniGateWidgetProvider.updateAll(app)
+            UniGateCompactWidgetProvider.updateAll(app)
+            TileService.requestListeningState(
+                app,
+                ComponentName(app, UniGateTileService::class.java),
+            )
+        }
     }
 
     fun connect(context: Context): Boolean {
