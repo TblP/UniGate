@@ -344,6 +344,12 @@ pub fn to_share(name: &str, outbound: &Outbound) -> String {
             server,
             port,
         } => amnezia_link(name, config, server, *port),
+        // XDRIVE — share-ссылка появится вместе с импортом/экспортом профиля;
+        // пока отдаём JSON-представление, как для socks/http.
+        Outbound::Xdrive { .. } => {
+            serde_json::to_string_pretty(&crate::config::outbound_to_singbox(outbound))
+                .unwrap_or_default()
+        }
     }
 }
 

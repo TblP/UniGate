@@ -85,6 +85,8 @@ pub fn server_domain(outbound: &Outbound) -> Option<&str> {
         | Outbound::Naive { server, .. }
         | Outbound::Tuic { server, .. }
         | Outbound::AmneziaWg { server, .. } => server,
+        // XDRIVE ходит через облачное хранилище — своего сервера у профиля нет.
+        Outbound::Xdrive { .. } => return None,
     };
     if server.parse::<std::net::IpAddr>().is_ok() {
         None
@@ -616,6 +618,8 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
         // AmneziaWG идёт через собственный движок (amneziawg.exe), не через sing-box —
         // сюда поток не доходит (менеджер подключения ветвится раньше).
         Outbound::AmneziaWg { .. } => json!({}),
+        // XDRIVE обслуживается движком Xray (как XHTTP) — sing-box outbound'а нет.
+        Outbound::Xdrive { .. } => json!({}),
     }
 }
 

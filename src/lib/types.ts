@@ -101,6 +101,15 @@ export type Outbound =
       config: string;
       server: string;
       port: number;
+    }
+  | {
+      // XDRIVE — транспорт Xray-core поверх облачного хранилища
+      type: "xdrive";
+      service: string;
+      remoteFolder: string;
+      secrets: string[];
+      uuid: string;
+      encryption: string;
     };
 
 export interface Profile {

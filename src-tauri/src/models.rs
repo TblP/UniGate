@@ -165,11 +165,30 @@ pub enum Outbound {
         server: String,
         port: u16,
     },
+    /// XDRIVE — транспорт Xray-core поверх облачного хранилища (Google Drive).
+    /// Обслуживается движком Xray (как XHTTP), сюда попадает только конфиг профиля.
+    Xdrive {
+        /// Тип сервиса хранения (напр. "google-drive").
+        service: String,
+        /// Идентификатор папки в хранилище.
+        remote_folder: String,
+        /// Секреты сервиса (client id, client secret, refresh token).
+        secrets: Vec<String>,
+        /// UUID транспорта.
+        uuid: String,
+        /// Параметры шифрования Xray (напр. "mlkem768x25519plus.native.0rtt...").
+        encryption: String,
+    },
 }
 
 impl Outbound {
     pub fn uses_xhttp(&self) -> bool {
         matches!(self, Self::Vless { transport: Some(Transport::Xhttp { .. }), .. })
+    }
+
+    /// Профиль обслуживается движком Xray (XDRIVE), а не sing-box.
+    pub fn uses_xdrive(&self) -> bool {
+        matches!(self, Self::Xdrive { .. })
     }
 }
 
@@ -355,5 +374,29 @@ impl Default for Settings {
             minimize_to_tray: true,
             admin_launch: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdrive_serde_roundtrip() {
+        let o = Outbound::Xdrive {
+            service: "google-drive".into(),
+            remote_folder: "FOLDER123".into(),
+            secrets: vec!["cid".into(), "csec".into(), "rt".into()],
+            uuid: "d2ba22ac-bcb9-46db-946e-ea777bffea7d".into(),
+            encryption: "mlkem768x25519plus.native.0rtt.AAAA".into(),
+        };
+        let j = serde_json::to_value(&o).unwrap();
+        assert_eq!(j["type"], "xdrive");
+        assert_eq!(j["remoteFolder"], "FOLDER123"); // camelCase, не remote_folder
+        assert_eq!(j["secrets"].as_array().unwrap().len(), 3);
+        let back: Outbound = serde_json::from_value(j).unwrap();
+        assert_eq!(back, o);
+        assert!(o.uses_xdrive());
+        assert!(!Outbound::Socks{server:"x".into(),port:1,username:None,password:None}.uses_xdrive());
     }
 }
