@@ -730,6 +730,60 @@ pub fn xray_xhttp_tun_shim(
     Ok(cfg)
 }
 
+/// XDRIVE-конфиг для Xray: транспорт поверх облачного хранилища.
+/// address/port в settings — только плейсхолдеры, XDRIVE никогда их не дозванивает:
+/// единственный внешний канал — API хранилища (свой TLS внутри).
+/// mux.cool обязателен (транспорт мультиплексирует потоки внутри одного сеанса),
+/// flow/Reality/tlsSettings не используются. tag нужен для статистики Xray.
+pub fn xray_xdrive(outbound: &Outbound, local_port: u16) -> Result<Value, String> {
+    let Outbound::Xdrive { service, remote_folder, secrets, uuid, encryption } = outbound else {
+        return Err("Ожидался профиль XDRIVE".into());
+    };
+    Ok(json!({
+        "log": { "loglevel": "warning", "access": "none" },
+        "inbounds": [{
+            "listen": "127.0.0.1", "port": local_port, "protocol": "socks",
+            "settings": { "auth": "noauth", "udp": false }
+        }],
+        "outbounds": [{
+            "protocol": "vless",
+            "tag": XRAY_TRAFFIC_TAG,
+            "settings": {
+                "address": "127.0.0.1",
+                "port": 443,
+                "id": uuid,
+                "encryption": encryption
+            },
+            "mux": { "enabled": true },
+            "streamSettings": {
+                "network": "xdrive",
+                "xdriveSettings": {
+                    "service": service,
+                    "remoteFolder": remote_folder,
+                    "secrets": secrets
+                }
+            }
+        }]
+    }))
+}
+
+/// Xray-шим XDRIVE поднимает SOCKS без UDP: proxy-outbound sing-box
+/// ограничиваем TCP, иначе UDP-сессии уходили бы в шим и висели.
+/// Пиннить адрес выхода нечего — у XDRIVE нет своего сервера.
+pub fn xray_xdrive_tun_shim(
+    outbound: &Outbound,
+    port: u16,
+    password: &str,
+) -> Result<Value, String> {
+    let mut cfg = xray_xdrive(outbound, port)?;
+    cfg["inbounds"][0]["settings"] = json!({
+        "auth": "password",
+        "accounts": [{ "user": "unigate", "pass": password }],
+        "udp": false
+    });
+    Ok(cfg)
+}
+
 /// Добавляет в outbound объект `transport`, если он задан (ws/grpc).
 fn apply_transport(v: &mut Value, transport: &Option<Transport>) {
     let Some(transport) = transport else { return };
@@ -1035,5 +1089,41 @@ mod tests {
         let cfg = generate(&domain_profile(), Mode::Tun, 2080, &Routing::default(), None, &ips, false, TunStack::Gvisor);
         let addr = cfg["inbounds"][0]["address"].as_array().unwrap();
         assert_eq!(addr.len(), 1);
+    }
+
+    #[test]
+    fn xdrive_proxy_config_shape() {
+        let o = Outbound::Xdrive { service:"google-drive".into(), remote_folder:"F1".into(),
+            secrets:vec!["a".into(),"b".into(),"c".into()], uuid:"U1".into(), encryption:"ENC1".into() };
+        let c = xray_xdrive(&o, 2080).unwrap();
+        assert_eq!(c["inbounds"][0]["protocol"], "socks");
+        assert_eq!(c["inbounds"][0]["port"], 2080);
+        assert_eq!(c["inbounds"][0]["settings"]["udp"], false);
+        let ob = &c["outbounds"][0];
+        assert_eq!(ob["protocol"], "vless");
+        assert_eq!(ob["tag"], XRAY_TRAFFIC_TAG);
+        assert_eq!(ob["settings"]["id"], "U1");
+        assert_eq!(ob["settings"]["encryption"], "ENC1"); // VLESS Encryption обязателен
+        assert_eq!(ob["mux"]["enabled"], true);            // mux.cool обязателен
+        assert_eq!(ob["streamSettings"]["network"], "xdrive");
+        assert_eq!(ob["streamSettings"]["xdriveSettings"]["service"], "google-drive");
+        assert_eq!(ob["streamSettings"]["xdriveSettings"]["remoteFolder"], "F1");
+        assert_eq!(ob["streamSettings"]["xdriveSettings"]["secrets"].as_array().unwrap().len(), 3);
+    }
+    #[test]
+    fn xdrive_tun_shim_auth() {
+        let o = Outbound::Xdrive { service:"google-drive".into(), remote_folder:"F1".into(),
+            secrets:vec!["a".into(),"b".into(),"c".into()], uuid:"U1".into(), encryption:"ENC1".into() };
+        let c = xray_xdrive_tun_shim(&o, 2081, "PASS").unwrap();
+        assert_eq!(c["inbounds"][0]["settings"]["auth"], "password");
+        assert_eq!(c["inbounds"][0]["settings"]["accounts"][0]["user"], "unigate");
+        assert_eq!(c["inbounds"][0]["settings"]["accounts"][0]["pass"], "PASS");
+        assert_eq!(c["inbounds"][0]["settings"]["udp"], false);
+        assert_eq!(c["outbounds"][0]["streamSettings"]["network"], "xdrive");
+    }
+    #[test]
+    fn xdrive_wrong_variant_err() {
+        let o = Outbound::Socks{server:"x".into(),port:1,username:None,password:None};
+        assert!(xray_xdrive(&o, 2080).is_err());
     }
 }
