@@ -381,6 +381,9 @@ function MobileConnection() {
       {shareText !== null && (
         <Modal title={t("connection.shareProfile")} onClose={() => setShareText(null)}>
           <div className="mobile-share-content">
+            {active?.outbound.type === "xdrive" && (
+              <p className="warn">{t("connection.shareSecretsWarning")}</p>
+            )}
             <textarea className="mobile-share-text" readOnly value={shareText} rows={7} />
             {/^[a-z][a-z0-9+.-]*:\/\//i.test(shareText) && <ProfileQr value={shareText} t={t} />}
             <button
