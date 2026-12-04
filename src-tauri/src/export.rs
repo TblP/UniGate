@@ -173,13 +173,20 @@ fn amnezia_link(name: &str, config: &str, server: &str, port: u16) -> String {
 
 /// JSON-представление профиля — sing-box outbound-объект (для вставки в конфиг
 /// или импорта как JSON). AmneziaWG отдаём его `.conf` — sing-box outbound'а у
-/// него нет (движок отдельный).
+/// него нет (движок отдельный). Xray-протоколы (XHTTP/XDRIVE) отдаём их
+/// клиентским Xray-конфигом — он же понимается импортом.
 pub fn to_json(outbound: &Outbound) -> String {
     match outbound {
         Outbound::AmneziaWg { config, .. } => config.clone(),
-        _ if outbound.uses_xhttp() => crate::config::xray_xhttp(outbound, 2080)
-            .and_then(|config| serde_json::to_string_pretty(&config).map_err(|e| e.to_string()))
-            .unwrap_or_default(),
+        _ if outbound.uses_xhttp() || outbound.uses_xdrive() => {
+            let cfg = if outbound.uses_xdrive() {
+                crate::config::xray_xdrive(outbound, 2080)
+            } else {
+                crate::config::xray_xhttp(outbound, 2080)
+            };
+            cfg.and_then(|c| serde_json::to_string_pretty(&c).map_err(|e| e.to_string()))
+                .unwrap_or_default()
+        }
         _ => serde_json::to_string_pretty(&crate::config::outbound_to_singbox(outbound))
             .unwrap_or_default(),
     }
@@ -344,11 +351,23 @@ pub fn to_share(name: &str, outbound: &Outbound) -> String {
             server,
             port,
         } => amnezia_link(name, config, server, *port),
-        // XDRIVE — share-ссылка появится вместе с импортом/экспортом профиля;
-        // пока отдаём JSON-представление, как для socks/http.
-        Outbound::Xdrive { .. } => {
-            serde_json::to_string_pretty(&crate::config::outbound_to_singbox(outbound))
-                .unwrap_or_default()
+        // XDRIVE не имеет серверной части — дескриптор профиля едет в base64(JSON),
+        // формат ключей совпадает с парсером `xdrive://` из `import.rs`.
+        Outbound::Xdrive {
+            service,
+            remote_folder,
+            secrets,
+            uuid,
+            encryption,
+        } => {
+            let descriptor = serde_json::json!({
+                "v": 1, "ps": name, "service": service, "folder": remote_folder,
+                "secrets": secrets, "id": uuid, "enc": encryption,
+            });
+            format!(
+                "xdrive://{}",
+                general_purpose::URL_SAFE_NO_PAD.encode(descriptor.to_string())
+            )
         }
     }
 }
@@ -536,6 +555,33 @@ mod tests {
         assert_eq!(container["containers"][0]["container"], "amnezia-awg3");
         assert_eq!(container["containers"][0]["awg"]["protocol_version"], 3);
         roundtrip("FR-AWG", outbound);
+    }
+
+    #[test]
+    fn xdrive_share_roundtrip() {
+        let o = Outbound::Xdrive{service:"google-drive".into(),remote_folder:"F1".into(),
+            secrets:vec!["cid".into(),"csec".into(),"rt".into()],uuid:"U1".into(),encryption:"ENC1".into()};
+        let link = to_share("FR Drive", &o);
+        assert!(link.starts_with("xdrive://"));
+        let (name, back) = crate::import::parse(&link).unwrap();
+        assert_eq!(name,"FR Drive"); assert_eq!(back, o);
+        let json = to_json(&o);
+        assert!(json.contains("\"xdrive\""));
+        let (_n, from_json) = crate::import::parse(&json).unwrap();
+        assert_eq!(from_json, o);
+    }
+
+    /// Имя с пробелами и unicode едет внутри base64(JSON) — не должно исказиться.
+    #[test]
+    fn xdrive_share_keeps_unicode_name() {
+        let outbound = Outbound::Xdrive {
+            service: "google-drive".into(),
+            remote_folder: "Папка 1".into(),
+            secrets: vec!["cid".into(), "csec".into(), "rt".into()],
+            uuid: "U1".into(),
+            encryption: "ENC1".into(),
+        };
+        roundtrip("FR Drive 🚀", outbound);
     }
 
     #[test]
