@@ -192,7 +192,28 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     let app_settings = settings::load(&app)?;
     let mut generated_profile = profile.clone();
     set_state(&app, ConnectionState::Connecting);
-    let xray_config = if profile.outbound.uses_xhttp() {
+    // XDRIVE ходит только через API облачного хранилища: у профиля нет сервера
+    // выхода, поэтому резолвить и пиннить нечего. Мост Xray сам защищает свои
+    // сокеты через VpnService.protect, анти-петля настраивается не здесь.
+    let xray_config = if profile.outbound.uses_xdrive() {
+        let password = uuid::Uuid::new_v4().to_string();
+        let shim = config::xray_xdrive_tun_shim(&profile.outbound, XRAY_SHIM_PORT, &password)
+            .inspect_err(|message| {
+                set_state(
+                    &app,
+                    ConnectionState::Error {
+                        message: message.clone(),
+                    },
+                );
+            })?;
+        generated_profile.outbound = Outbound::Socks {
+            server: "127.0.0.1".into(),
+            port: XRAY_SHIM_PORT,
+            username: Some("unigate".into()),
+            password: Some(password),
+        };
+        Some(shim.to_string())
+    } else if profile.outbound.uses_xhttp() {
         let shim = async {
             let Outbound::Vless { server, port, .. } = &profile.outbound else {
                 return Err("Ожидался профиль VLESS + XHTTP".to_string());
