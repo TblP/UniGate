@@ -948,6 +948,37 @@ fn exclude_endpoint_from_tun(cfg: &mut serde_json::Value, ips: &[std::net::IpAdd
     tun["route_exclude_address"] = serde_json::Value::Array(excludes);
 }
 
+/// XDRIVE: трафик и DNS самого Xray-шима обязаны идти мимо TUN, иначе петля —
+/// единственный внешний канал XDRIVE это API хранилища с ДИНАМИЧЕСКИМИ IP,
+/// поэтому исключаем по имени процесса, а не по адресу. DNS шима оставляем на
+/// системном резолвере (`local`): иначе каждый запрос к API хранилища шёл бы
+/// через туннель, который этот же шим и поднимает.
+fn apply_xdrive_direct_rules(cfg: &mut serde_json::Value, xray_name: &str) {
+    let process_rule = serde_json::json!({ "process_name": [xray_name], "outbound": "direct" });
+    if let Some(rules) = cfg
+        .get_mut("route")
+        .and_then(|r| r.get_mut("rules"))
+        .and_then(|r| r.as_array_mut())
+    {
+        // после sniff + hijack-dns (первые два правила), до обходов/per-app
+        if !rules.contains(&process_rule) {
+            let at = 2.min(rules.len());
+            rules.splice(at..at, [process_rule]);
+        }
+    }
+    // Нет объекта `dns` (proxy-режим) — правил DNS тоже нет, блок no-op.
+    let Some(dns) = cfg.get_mut("dns") else { return };
+    let dns_rule = serde_json::json!({ "process_name": [xray_name], "server": "local" });
+    if dns.get("rules").is_none() {
+        dns["rules"] = serde_json::Value::Array(Vec::new());
+    }
+    if let Some(rules) = dns.get_mut("rules").and_then(|r| r.as_array_mut()) {
+        if !rules.contains(&dns_rule) {
+            rules.insert(0, dns_rule);
+        }
+    }
+}
+
 fn set_state(app: &AppHandle, state: ConnectionState) {
     if let Some(conn) = app.try_state::<Connection>() {
         if let Ok(mut guard) = conn.0.lock() {
@@ -1076,11 +1107,13 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     let settings = settings::load(&app)?;
     let mode = settings.mode;
     let xhttp = profile.outbound.uses_xhttp();
-    if xhttp && !cfg!(any(target_os = "windows", target_os = "macos")) {
-        return Err("XHTTP пока доступен только на Windows и macOS".into());
+    let xdrive = profile.outbound.uses_xdrive();
+    let xray_engine = xhttp || xdrive;
+    if xray_engine && !cfg!(any(target_os = "windows", target_os = "macos")) {
+        return Err("XHTTP/XDRIVE пока доступны только на Windows и macOS".into());
     }
-    let xray_tun = xhttp && mode == Mode::Tun;
-    let xray_proxy = xhttp && !xray_tun;
+    let xray_tun = xray_engine && mode == Mode::Tun;
+    let xray_proxy = xray_engine && !xray_tun;
     #[cfg(not(target_os = "macos"))]
     if mode == Mode::Tun && !elevation::is_elevated() {
         let msg =
@@ -1125,7 +1158,9 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     };
     #[cfg(target_os = "windows")]
     let bootstrap_ips = if mode == Mode::Tun
-        && (awg_shim || xray_tun || matches!(profile.outbound, Outbound::Naive { .. }))
+        && (awg_shim
+            || (xray_tun && !xdrive)
+            || matches!(profile.outbound, Outbound::Naive { .. }))
     {
         resolve_server_ips(&profile.outbound).await
     } else {
@@ -1174,23 +1209,36 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     // Профиль для генератора: AmneziaWG через шим для sing-box — обычный
     // SOCKS5-outbound на localhost
     let mut gen_profile = profile.clone();
-    let xray_shim = if xray_tun {
-        let Outbound::Vless { server, .. } = &profile.outbound else { unreachable!() };
-        let result = server.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok()
-            .or_else(|| bootstrap_ips.first().copied())
-            .ok_or("Не удалось определить IP XHTTP-сервера до запуска TUN".to_string())
-            .and_then(|ip| {
-                let password = uuid::Uuid::new_v4().to_string();
-                let cfg = config::xray_xhttp_tun_shim(&profile.outbound, SHIM_PORT, ip, &password)?;
+    // Шим Xray поднимает локальный SOCKS5 на SHIM_PORT. IP endpoint нужен
+    // только XHTTP (исключение из маршрутов TUN); у XDRIVE своего сервера нет.
+    let xray_shim: Option<(Option<std::net::IpAddr>, serde_json::Value)> = if xray_tun {
+        let result: Result<Option<(Option<std::net::IpAddr>, serde_json::Value)>, String> = if xdrive {
+            let password = uuid::Uuid::new_v4().to_string();
+            config::xray_xdrive_tun_shim(&profile.outbound, SHIM_PORT, &password).map(|cfg| {
                 gen_profile.outbound = Outbound::Socks {
                     server: "127.0.0.1".into(), port: SHIM_PORT,
                     username: Some("unigate".into()), password: Some(password),
                 };
-                Ok((ip, cfg))
-            });
-        Some(result.inspect_err(|message| {
+                Some((None, cfg))
+            })
+        } else {
+            let Outbound::Vless { server, .. } = &profile.outbound else { unreachable!() };
+            server.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok()
+                .or_else(|| bootstrap_ips.first().copied())
+                .ok_or("Не удалось определить IP XHTTP-сервера до запуска TUN".to_string())
+                .and_then(|ip| {
+                    let password = uuid::Uuid::new_v4().to_string();
+                    let cfg = config::xray_xhttp_tun_shim(&profile.outbound, SHIM_PORT, ip, &password)?;
+                    gen_profile.outbound = Outbound::Socks {
+                        server: "127.0.0.1".into(), port: SHIM_PORT,
+                        username: Some("unigate".into()), password: Some(password),
+                    };
+                    Ok(Some((Some(ip), cfg)))
+                })
+        };
+        result.inspect_err(|message| {
             set_state(&app, ConnectionState::Error { message: message.clone() });
-        })?)
+        })?
     } else { None };
     let awg_password = awg_shim.then(|| uuid::Uuid::new_v4().to_string());
     if let Some(password) = &awg_password {
@@ -1204,7 +1252,12 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
 
     // генерируем и пишем рабочий конфиг
     let mut cfg = if xray_proxy {
-        config::xray_xhttp(&profile.outbound, LOCAL_PORT).inspect_err(|message| {
+        let generated = if xdrive {
+            config::xray_xdrive(&profile.outbound, LOCAL_PORT)
+        } else {
+            config::xray_xhttp(&profile.outbound, LOCAL_PORT)
+        };
+        generated.inspect_err(|message| {
             set_state(&app, ConnectionState::Error { message: message.clone() });
         })?
     } else { config::generate_with_vpn_routes(
@@ -1233,8 +1286,20 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     if let Some((ip, _)) = &xray_shim {
-        exclude_endpoint_from_tun(&mut cfg, &[*ip]);
+        if let Some(ip) = ip {
+            exclude_endpoint_from_tun(&mut cfg, &[*ip]);
+        }
         config::force_tcp_proxy(&mut cfg);
+    }
+    // XDRIVE: IP endpoint исключить нельзя — внешний канал шима это API
+    // хранилища с динамическими адресами. Уводим мимо TUN по имени процесса
+    // (трафик + DNS); в proxy-режиме route/dns в конфиге нет — no-op.
+    if xdrive && mode == Mode::Tun {
+        if let Some(name) = xray_exe()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        {
+            apply_xdrive_direct_rules(&mut cfg, &name);
+        }
     }
 
     // Трафик самого шима (UDP к AWG-серверу) обязан идти мимо TUN, иначе цикл:
@@ -1387,7 +1452,9 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
                 }
             }
             let skip = tail.len().saturating_sub(5);
-            let mut message = "Xray не открыл локальный прокси. Проверьте параметры XHTTP.".to_string();
+            let what = if xdrive { "XDRIVE" } else { "XHTTP" };
+            let mut message =
+                format!("Xray не открыл локальный прокси. Проверьте параметры {what}.");
             if !tail.is_empty() {
                 message = format!("{message}\n{}", tail[skip..].join("\n"));
             }
@@ -1933,8 +2000,98 @@ pub async fn disconnect(app: AppHandle) -> Result<ConnectionState, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_awg_config_for_macos, parse_vpn_route_prefixes, pin_awg_endpoint, valid_geoip,
+        apply_xdrive_direct_rules, normalize_awg_config_for_macos, parse_vpn_route_prefixes,
+        pin_awg_endpoint, valid_geoip,
     };
+    use serde_json::json;
+
+    /// Форма TUN-конфига: sniff + hijack-dns + обход LAN, DNS-правило RU.
+    fn xdrive_tun_config() -> serde_json::Value {
+        json!({
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "remote", "server": "8.8.8.8" },
+                    { "type": "local", "tag": "local" }
+                ],
+                "final": "remote",
+                "rules": [
+                    { "domain_suffix": [".ru"], "action": "route", "server": "local" }
+                ]
+            },
+            "route": {
+                "final": "proxy",
+                "rules": [
+                    { "action": "sniff" },
+                    { "protocol": "dns", "action": "hijack-dns" },
+                    { "ip_is_private": true, "outbound": "direct" }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn xdrive_tun_rules_bypass_tun_by_process_name() {
+        let mut cfg = xdrive_tun_config();
+        apply_xdrive_direct_rules(&mut cfg, "xray.exe");
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 4, "process-правило вставлено ровно одно");
+        assert_eq!(
+            rules[2],
+            json!({ "process_name": ["xray.exe"], "outbound": "direct" }),
+            "правило процесса — сразу после sniff и hijack-dns"
+        );
+        // Прежние правила сохранены и не переставлены.
+        assert_eq!(rules[0], json!({ "action": "sniff" }));
+        assert_eq!(rules[1], json!({ "protocol": "dns", "action": "hijack-dns" }));
+        assert_eq!(rules[3], json!({ "ip_is_private": true, "outbound": "direct" }));
+
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        assert_eq!(dns_rules.len(), 2);
+        assert_eq!(
+            dns_rules[0],
+            json!({ "process_name": ["xray.exe"], "server": "local" }),
+            "DNS шима — первым правилом на системный резолвер"
+        );
+        // Прежнее DNS-правило осталось следом, без изменений.
+        assert_eq!(
+            dns_rules[1],
+            json!({ "domain_suffix": [".ru"], "action": "route", "server": "local" })
+        );
+    }
+
+    #[test]
+    fn xdrive_creates_dns_rules_when_only_servers_are_present() {
+        // Дефолтная маршрутизация: `dns` есть, а списка правил нет вовсе.
+        let mut cfg = xdrive_tun_config();
+        cfg["dns"].as_object_mut().unwrap().remove("rules");
+
+        apply_xdrive_direct_rules(&mut cfg, "xray.exe");
+
+        assert_eq!(
+            cfg["dns"]["rules"],
+            json!([{ "process_name": ["xray.exe"], "server": "local" }])
+        );
+    }
+
+    #[test]
+    fn xdrive_direct_rules_skip_proxy_config() {
+        // Proxy-режим: ни route, ни dns в конфиге Xray нет — блок обязан быть no-op.
+        let mut cfg = json!({ "inbounds": [], "outbounds": [] });
+        apply_xdrive_direct_rules(&mut cfg, "xray.exe");
+        assert_eq!(cfg, json!({ "inbounds": [], "outbounds": [] }));
+    }
+
+    #[test]
+    fn xdrive_direct_rules_are_not_duplicated_on_second_call() {
+        let mut cfg = xdrive_tun_config();
+        apply_xdrive_direct_rules(&mut cfg, "xray.exe");
+        let once = cfg.clone();
+
+        apply_xdrive_direct_rules(&mut cfg, "xray.exe");
+
+        assert_eq!(cfg, once, "повторный вызов не должен дублировать правила");
+    }
 
     #[test]
     fn awg_domain_endpoint_is_pinned_to_session_ip() {

@@ -26,6 +26,11 @@
           "name": "binaries/amneziawg",
           "sidecar": true,
           "args": true
+        },
+        {
+          "name": "binaries/xray",
+          "sidecar": true,
+          "args": true
         }
       ]
     }
