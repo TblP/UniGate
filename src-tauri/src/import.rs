@@ -311,8 +311,20 @@ fn xdrive_outbound(
     uuid: String,
     encryption: String,
 ) -> Result<Outbound, String> {
+    // Структурные поля тримим: пробелы в дескрипторе иначе дают навсегда
+    // сломанный профиль (import-only, починить негде). secrets-токены не трогаем.
+    let service = service.trim().to_string();
+    let remote_folder = remote_folder.trim().to_string();
+    let uuid = uuid.trim().to_string();
     if service.is_empty() {
         return Err("XDRIVE: не указан сервис хранения (service)".into());
+    }
+    // Модель хранит только google-drive. Бэкенды s3/template/local требуют
+    // блоков xdriveSettings (s3{endpoint,region,bucket}, template), которых у
+    // нас нет: такой профиль импортировался бы, но молча ломался при каждом
+    // подключении, а починить его негде (ручной формы нет). Отсеиваем сразу.
+    if service != "google-drive" && service != "Google Drive" {
+        return Err("XDRIVE: поддерживается только сервис google-drive".into());
     }
     if remote_folder.is_empty() {
         return Err("XDRIVE: не указана папка в хранилище (remoteFolder)".into());
@@ -1249,6 +1261,40 @@ mod tests {
                 .to_string();
             let err = parse(&json).unwrap_err();
             assert!(err.contains("XDRIVE"), "{proto}: {err}");
+        }
+    }
+
+    #[test]
+    fn xdrive_rejects_unsupported_service() {
+        // s3/template/local требуют блоков xdriveSettings, которых модель не
+        // хранит: импорт обязан отсеять их сразу, иначе профиль молча ломается
+        // при подключении, а починить его негде (import-only).
+        for svc in ["s3", "template", "local", "dropbox"] {
+            let err = parse(&xdrive_link(serde_json::json!({"v":1,"ps":"x",
+                "service":svc,"folder":"F1","secrets":["a","b","c"],"id":"U1","enc":"ENC1"})))
+                .unwrap_err();
+            assert!(err.contains("google-drive"), "service={svc}: {err}");
+        }
+        // «Google Drive» (ровно как принимает Xray storage.go) — допустим.
+        assert!(parse(&xdrive_link(serde_json::json!({"v":1,
+            "service":"Google Drive","folder":"F1","secrets":["a"],"id":"U1","enc":"ENC1"})))
+            .is_ok());
+    }
+
+    #[test]
+    fn xdrive_trims_structural_fields() {
+        // Пробелы в дескрипторе не должны давать навсегда сломанный профиль.
+        let (_, o) = parse(&xdrive_link(serde_json::json!({"v":1,
+            "service":" google-drive ","folder":" F1 ","secrets":["a"],"id":" U1 ","enc":" ENC1 "})))
+            .unwrap();
+        match o {
+            Outbound::Xdrive { service, remote_folder, uuid, encryption, .. } => {
+                assert_eq!(service, "google-drive");
+                assert_eq!(remote_folder, "F1");
+                assert_eq!(uuid, "U1");
+                assert_eq!(encryption, "ENC1");
+            }
+            _ => panic!("ожидался Xdrive"),
         }
     }
 

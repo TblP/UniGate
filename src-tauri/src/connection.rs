@@ -968,7 +968,8 @@ fn apply_xdrive_direct_rules(cfg: &mut serde_json::Value, xray_name: &str) {
     }
     // Нет объекта `dns` (proxy-режим) — правил DNS тоже нет, блок no-op.
     let Some(dns) = cfg.get_mut("dns") else { return };
-    let dns_rule = serde_json::json!({ "process_name": [xray_name], "server": "local" });
+    let dns_rule =
+        serde_json::json!({ "process_name": [xray_name], "action": "route", "server": "local" });
     if dns.get("rules").is_none() {
         dns["rules"] = serde_json::Value::Array(Vec::new());
     }
@@ -2050,7 +2051,7 @@ mod tests {
         assert_eq!(dns_rules.len(), 2);
         assert_eq!(
             dns_rules[0],
-            json!({ "process_name": ["xray.exe"], "server": "local" }),
+            json!({ "process_name": ["xray.exe"], "action": "route", "server": "local" }),
             "DNS шима — первым правилом на системный резолвер"
         );
         // Прежнее DNS-правило осталось следом, без изменений.
@@ -2070,7 +2071,7 @@ mod tests {
 
         assert_eq!(
             cfg["dns"]["rules"],
-            json!([{ "process_name": ["xray.exe"], "server": "local" }])
+            json!([{ "process_name": ["xray.exe"], "action": "route", "server": "local" }])
         );
     }
 

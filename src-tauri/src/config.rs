@@ -1120,6 +1120,11 @@ mod tests {
         assert_eq!(c["inbounds"][0]["settings"]["accounts"][0]["pass"], "PASS");
         assert_eq!(c["inbounds"][0]["settings"]["udp"], false);
         assert_eq!(c["outbounds"][0]["streamSettings"]["network"], "xdrive");
+        // TUN-шим НЕ должен поднимать metrics/stats/policy: иначе Xray занял бы
+        // :9090 и конфликтнул с Clash API sing-box (criterion-2 invariant).
+        assert!(c["metrics"].is_null(), "shim без metrics");
+        assert!(c["stats"].is_null(), "shim без stats");
+        assert!(c["policy"].is_null(), "shim без policy");
     }
     #[test]
     fn xdrive_wrong_variant_err() {
