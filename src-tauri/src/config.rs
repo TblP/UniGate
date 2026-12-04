@@ -784,6 +784,39 @@ pub fn xray_xdrive_tun_shim(
     Ok(cfg)
 }
 
+/// XDRIVE на Android: обход DNS для API хранилища — по ИМЕНИ хоста, не по пакету.
+///
+/// Транспорт google-drive резолвит `www.googleapis.com`/`oauth2.googleapis.com`
+/// ПО ИМЕНИ (drive.go), а DNS-запрос на Android отправляет СИСТЕМНЫЙ резолвер
+/// (netd) через cgo `getaddrinfo`, а не приложение: пакет несёт UID netd, поэтому
+/// `package_name`-матч на `com.unigate.app` НЕ срабатывает (кодбаза уже кодирует
+/// это в VpnLocalConfig.kt: «Android's DNS resolver may own the socket on behalf
+/// of the app», поэтому там используется invert). Без обхода запрос входил бы в
+/// TUN → `hijack-dns` → `dns.final=remote` (DoH через `proxy` = тот же Xray) →
+/// рекурсия и «Connected» без трафика в режимах Off/Except.
+///
+/// Ключуем по имени: google-drive диалит ровно две compile-time константы
+/// (`oauth2.googleapis.com/token`, `www.googleapis.com/drive|upload`). Матч в
+/// DNS-роутере не зависит от владельца сокета и работает на API<29 (где
+/// `findConnectionOwner` бросает). `local` (UDP 77.88.8.8, без detour) защищён
+/// libbox и минует TUN → ответ возвращается Xray без петли.
+///
+/// Route-правило НЕ добавляем: сокеты Xray/libbox уже protected на уровне ОС
+/// (`VpnService.protect`), а обход всего пакета UniGate увёл бы его собственный
+/// reqwest-трафик (обновление подписок/проверка обновлений) мимо туннеля —
+/// desktop исключает только процесс xray, не всё приложение.
+pub fn xdrive_android_dns_bypass(cfg: &mut Value) {
+    let dns_rule = json!({
+        "domain": ["www.googleapis.com", "oauth2.googleapis.com"],
+        "action": "route",
+        "server": "local"
+    });
+    match cfg["dns"]["rules"].as_array_mut() {
+        Some(rules) => rules.insert(0, dns_rule),
+        None => cfg["dns"]["rules"] = json!([dns_rule]),
+    }
+}
+
 /// Добавляет в outbound объект `transport`, если он задан (ws/grpc).
 fn apply_transport(v: &mut Value, transport: &Option<Transport>) {
     let Some(transport) = transport else { return };
@@ -1130,5 +1163,35 @@ mod tests {
     fn xdrive_wrong_variant_err() {
         let o = Outbound::Socks{server:"x".into(),port:1,username:None,password:None};
         assert!(xray_xdrive(&o, 2080).is_err());
+    }
+
+    #[test]
+    fn xdrive_android_dns_bypass_by_host() {
+        // dns.rules уже есть (RU) — правило хоста становится первым, RU сохранён.
+        let mut cfg = json!({
+            "dns": { "servers": [], "final": "remote", "rules": [
+                { "domain_suffix": [".ru"], "action": "route", "server": "local" }
+            ]},
+            "route": { "rules": [ {"action":"sniff"}, {"protocol":"dns","action":"hijack-dns"} ] }
+        });
+        xdrive_android_dns_bypass(&mut cfg);
+        let dr = cfg["dns"]["rules"].as_array().unwrap();
+        assert_eq!(dr.len(), 2);
+        assert_eq!(dr[0], json!({
+            "domain": ["www.googleapis.com", "oauth2.googleapis.com"],
+            "action": "route", "server": "local"
+        }));
+        assert_eq!(dr[1], json!({ "domain_suffix": [".ru"], "action": "route", "server": "local" }));
+        // route.rules НЕ трогаем: сокеты Xray уже protected, обход всего пакета
+        // увёл бы reqwest (подписки/обновления) мимо туннеля.
+        assert_eq!(cfg["route"]["rules"].as_array().unwrap().len(), 2);
+
+        // Нет dns.rules (дефолтная маршрутизация) — создаём массив с правилом.
+        let mut cfg2 = json!({ "dns": { "servers": [], "final": "remote" } });
+        xdrive_android_dns_bypass(&mut cfg2);
+        assert_eq!(cfg2["dns"]["rules"], json!([{
+            "domain": ["www.googleapis.com", "oauth2.googleapis.com"],
+            "action": "route", "server": "local"
+        }]));
     }
 }

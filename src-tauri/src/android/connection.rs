@@ -183,30 +183,6 @@ fn looks_like_android_package(value: &str) -> bool {
     value.contains('.') && !value.to_ascii_lowercase().ends_with(".exe")
 }
 
-/// XDRIVE на Android: у профиля нет своего сервера, а транспорт Xray резолвит API
-/// хранилища (`www.googleapis.com`) ПО ИМЕНИ. DNS-сокеты Go-резолвера НЕ проходят
-/// через `VpnService.protect` (`protectSocket` в мосту применяется только к
-/// финальному connection-сокету, `net.Dialer.Control`), поэтому в режимах
-/// Off/Except собственный DNS-запрос UniGate входил бы в TUN → `hijack-dns` →
-/// `dns.final=remote` (DoH через `proxy` = тот же Xray) → рекурсивный резолв и
-/// «Connected» без трафика. Зеркалим desktop-обход (`apply_xdrive_direct_rules`),
-/// но по пакету вместо `process_name`: трафик и DNS самого UniGate идут мимо
-/// туннеля. `local`-резолвер (UDP 77.88.8.8, без detour) защищён libbox и минует
-/// TUN, поэтому ответ возвращается Xray без петли.
-fn apply_xdrive_android_bypass(cfg: &mut serde_json::Value) {
-    const PKG: &str = "com.unigate.app";
-    if let Some(rules) = cfg["route"]["rules"].as_array_mut() {
-        let at = 2.min(rules.len()); // после sniff + hijack-dns
-        rules.insert(at, serde_json::json!({ "package_name": [PKG], "outbound": "direct" }));
-    }
-    let dns_rule =
-        serde_json::json!({ "package_name": [PKG], "action": "route", "server": "local" });
-    match cfg["dns"]["rules"].as_array_mut() {
-        Some(rules) => rules.insert(0, dns_rule),
-        None => cfg["dns"]["rules"] = serde_json::json!([dns_rule]),
-    }
-}
-
 #[tauri::command]
 pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionState, String> {
     let profile = profiles::list(&app)?
@@ -327,7 +303,7 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
         config::force_tcp_proxy(&mut config);
     }
     if profile.outbound.uses_xdrive() {
-        apply_xdrive_android_bypass(&mut config);
+        config::xdrive_android_dns_bypass(&mut config);
     }
     let config = serde_json::to_string(&config)
         .map_err(|error| format!("Не удалось создать Android-конфиг: {error}"))?;
