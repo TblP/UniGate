@@ -1,8 +1,8 @@
 //! Импорт профиля из share-ссылки или JSON.
 //!
 //! Поддержаны ссылки: `hysteria2://`/`hy2://`, `vless://`, `trojan://`,
-//! `tuic://`, `ss://`, `vmess://`, а также JSON sing-box (одиночный outbound
-//! или полный конфиг с `outbounds`). Подписки — Phase 6.
+//! `tuic://`, `ss://`, `vmess://`, `xdrive://`, а также JSON sing-box (одиночный
+//! outbound или полный конфиг с `outbounds`) и полный Xray JSON (XHTTP/XDRIVE).
 
 use crate::models::{Outbound, TlsOpts, Transport};
 use base64::{engine::general_purpose, Engine};
@@ -38,6 +38,10 @@ fn from_link(s: &str) -> Result<(String, Outbound), String> {
     }
     if let Some(rest) = s.strip_prefix("vmess://") {
         return parse_vmess(rest);
+    }
+    // xdrive:// — base64url(JSON) дескриптор профиля, тоже ломает URL-парсер
+    if let Some(rest) = s.strip_prefix("xdrive://") {
+        return parse_xdrive(rest);
     }
 
     let url = Url::parse(s).map_err(|e| format!("ссылка не распознана: {e}"))?;
@@ -272,6 +276,82 @@ fn parse_vmess(rest: &str) -> Result<(String, Outbound), String> {
     ))
 }
 
+// --- XDRIVE ------------------------------------------------------------------
+
+/// `xdrive://base64url_no_pad(JSON)` — компактный дескриптор профиля XDRIVE.
+/// Ключи спецификации: `{v, ps, service, folder, secrets, id, enc}`; `v` информативный
+/// (игнорируем для forward-compat), `ps` — имя профиля.
+fn parse_xdrive(rest: &str) -> Result<(String, Outbound), String> {
+    let json = b64_decode(rest).ok_or("xdrive: не удалось декодировать base64")?;
+    let v: Value = serde_json::from_str(&json).map_err(|e| format!("xdrive: JSON: {e}"))?;
+
+    let name = v
+        .get("ps")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("XDRIVE")
+        .to_string();
+
+    let outbound = xdrive_outbound(
+        xstr(&v, "service"),
+        xstr(&v, "folder"),
+        xdrive_secrets(v.get("secrets")),
+        xstr(&v, "id"),
+        xstr(&v, "enc"),
+    )?;
+    Ok((name, outbound))
+}
+
+/// Собирает и валидирует XDRIVE-профиль — общий путь для ссылки и Xray JSON.
+fn xdrive_outbound(
+    service: String,
+    remote_folder: String,
+    secrets: Vec<String>,
+    uuid: String,
+    encryption: String,
+) -> Result<Outbound, String> {
+    if service.is_empty() {
+        return Err("XDRIVE: не указан сервис хранения (service)".into());
+    }
+    if remote_folder.is_empty() {
+        return Err("XDRIVE: не указана папка в хранилище (remoteFolder)".into());
+    }
+    if uuid.is_empty() {
+        return Err("XDRIVE: не указан id (UUID) транспорта".into());
+    }
+    if secrets.is_empty() || secrets.iter().any(String::is_empty) {
+        return Err("XDRIVE: нужен непустой список secrets сервиса хранения".into());
+    }
+    // Xray 26.11.9 не стартует XDRIVE без VLESS Encryption — отсеиваем до запуска ядра.
+    // Сам mlkem-payload не проверяем: это забота Xray.
+    let encryption = encryption.trim();
+    if encryption.is_empty() || encryption.eq_ignore_ascii_case("none") {
+        return Err(
+            "XDRIVE требует VLESS Encryption (mlkem…) — возьмите ссылку/конфиг с encryption".into(),
+        );
+    }
+    Ok(Outbound::Xdrive {
+        service,
+        remote_folder,
+        secrets,
+        uuid,
+        encryption: encryption.to_string(),
+    })
+}
+
+/// `secrets` из дескриптора/`xdriveSettings`: массив строк (нестроковые станут пустыми
+/// и будут отклонены валидацией). Длина не фиксируется — она backend-специфична.
+fn xdrive_secrets(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|x| x.as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // --- Amnezia vpn:// -----------------------------------------------------------
 
 /// Декодирует контейнер Amnezia `vpn://` и мапит поддержанный контейнер в Outbound.
@@ -392,6 +472,11 @@ fn xray_to_outbound(xray: &Value) -> Result<Outbound, String> {
 
     match proto {
         "vless" => {
+            // XDRIVE живёт в плоских settings {address,port,id,encryption} без vnext,
+            // поэтому распознаём его ДО vnext_first и не идём через Transport.
+            if xray_network(stream) == Some("xdrive") {
+                return xdrive_from_xray(settings, stream);
+            }
             let node = vnext_first(settings)?;
             let user = users_first(node)?;
             let (tls, transport) = xray_stream(stream);
@@ -449,7 +534,7 @@ fn xray_to_outbound(xray: &Value) -> Result<Outbound, String> {
     }
 }
 
-/// XHTTP поддерживается только для VLESS (через Xray); sing-box его не знает,
+/// XHTTP и XDRIVE поддерживаются только для VLESS (через Xray); sing-box их не знает,
 /// поэтому для остальных протоколов отклоняем импорт сразу, а не падением ядра.
 fn xray_stream_no_xhttp(
     stream: Option<&Value>,
@@ -459,7 +544,30 @@ fn xray_stream_no_xhttp(
     if matches!(transport, Some(Transport::Xhttp { .. })) {
         return Err(format!("XHTTP поддерживается только для VLESS, не для {proto}"));
     }
+    if xray_network(stream) == Some("xdrive") {
+        return Err(format!("XDRIVE поддерживается только для VLESS, не для {proto}"));
+    }
     Ok((tls, transport))
+}
+
+/// XDRIVE-аутбаунд Xray (VLESS с `network:"xdrive"`) → наш профиль.
+fn xdrive_from_xray(settings: Option<&Value>, stream: Option<&Value>) -> Result<Outbound, String> {
+    let flat = settings.unwrap_or(&Value::Null);
+    let x = stream
+        .and_then(|s| s.get("xdriveSettings"))
+        .ok_or("xray: нет streamSettings.xdriveSettings")?;
+    xdrive_outbound(
+        xstr(x, "service"),
+        xstr(x, "remoteFolder"),
+        xdrive_secrets(x.get("secrets")),
+        xstr(flat, "id"),
+        xstr(flat, "encryption"),
+    )
+}
+
+/// Имя транспорта Xray (`streamSettings.network`).
+fn xray_network(stream: Option<&Value>) -> Option<&str> {
+    stream.and_then(|s| s.get("network")).and_then(Value::as_str)
 }
 
 /// streamSettings Xray → (TlsOpts, Transport).
@@ -588,7 +696,12 @@ fn from_json(s: &str) -> Result<(String, Outbound), String> {
         if outbound.uses_xhttp() {
             return Ok(("VLESS XHTTP".into(), outbound));
         }
-        return Err("Импорт полного Xray JSON доступен только для VLESS + TLS + XHTTP".into());
+        if outbound.uses_xdrive() {
+            return Ok(("XDRIVE".into(), outbound));
+        }
+        return Err(
+            "Импорт полного Xray JSON доступен только для VLESS + TLS + XHTTP и XDRIVE".into(),
+        );
     }
 
     let ob = if let Some(arr) = value.get("outbounds").and_then(|v| v.as_array()) {
@@ -1066,6 +1179,93 @@ mod tests {
             "streamSettings": { "network": "splithttp", "security": "tls" }
         }]});
         assert!(xray_to_outbound(&trojan).is_err());
+    }
+
+    #[test]
+    fn xdrive_link_roundtrip() {
+        let link = "xdrive://".to_string() + &general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({"v":1,"ps":"FR Drive","service":"google-drive","folder":"F1",
+                "secrets":["cid","csec","rt"],"id":"U1","enc":"ENC1"}).to_string());
+        let (name, o) = parse(&link).unwrap();
+        assert_eq!(name, "FR Drive");
+        match o { Outbound::Xdrive{service,remote_folder,secrets,uuid,encryption} => {
+            assert_eq!(service,"google-drive"); assert_eq!(remote_folder,"F1");
+            assert_eq!(secrets, vec!["cid","csec","rt"]); assert_eq!(uuid,"U1"); assert_eq!(encryption,"ENC1");
+        } _ => panic!("expected Xdrive") }
+    }
+
+    #[test]
+    fn xdrive_full_json_import() {
+        // Xray client config: outbounds[0].protocol=vless, settings flat {id,encryption},
+        // streamSettings.network=xdrive, xdriveSettings{service,remoteFolder,secrets}
+        let json = serde_json::json!({"outbounds":[{"protocol":"vless",
+            "settings":{"address":"127.0.0.1","port":443,"id":"U1","encryption":"ENC1"},
+            "streamSettings":{"network":"xdrive","xdriveSettings":{"service":"google-drive","remoteFolder":"F1","secrets":["cid","csec","rt"]}}}]}).to_string();
+        let (_name, o) = parse(&json).unwrap();
+        assert!(matches!(o, Outbound::Xdrive{..}));
+    }
+
+    /// Ссылка `xdrive://base64url(JSON)` с заданным дескриптором.
+    fn xdrive_link(json: Value) -> String {
+        format!(
+            "xdrive://{}",
+            general_purpose::URL_SAFE_NO_PAD.encode(json.to_string())
+        )
+    }
+
+    /// Полный Xray JSON с одним VLESS-аутбаундом и XDRIVE-транспортом.
+    fn xdrive_json(encryption: &str) -> String {
+        serde_json::json!({"outbounds":[{"protocol":"vless",
+            "settings":{"address":"127.0.0.1","port":443,"id":"U1","encryption":encryption},
+            "streamSettings":{"network":"xdrive","xdriveSettings":{
+                "service":"google-drive","remoteFolder":"F1","secrets":["cid","csec","rt"]}}}]})
+        .to_string()
+    }
+
+    #[test]
+    fn xdrive_encryption_required() {
+        // Xray 26.11.9 не стартует XDRIVE с encryption = "none"/пустым — отсеиваем на импорте.
+        for enc in ["none", ""] {
+            let link = parse(&xdrive_link(serde_json::json!({"v":1,"ps":"x",
+                "service":"google-drive","folder":"F1","secrets":["a","b","c"],"id":"U1","enc":enc})))
+                .unwrap_err();
+            assert!(link.contains("encryption"), "link enc={enc:?}: {link}");
+            let json = parse(&xdrive_json(enc)).unwrap_err();
+            assert!(json.contains("encryption"), "json enc={enc:?}: {json}");
+        }
+    }
+
+    #[test]
+    fn xdrive_non_vless_rejected() {
+        for (proto, settings) in [
+            ("vmess", serde_json::json!({"vnext":[{"address":"ex.com","port":443,
+                "users":[{"id":"U1"}]}]})),
+            ("trojan", serde_json::json!({"servers":[{"address":"ex.com","port":443,
+                "password":"p"}]})),
+        ] {
+            let json = serde_json::json!({"outbounds":[{"protocol":proto,"settings":settings,
+                "streamSettings":{"network":"xdrive","xdriveSettings":{
+                    "service":"google-drive","remoteFolder":"F1","secrets":["cid","csec","rt"]}}}]})
+                .to_string();
+            let err = parse(&json).unwrap_err();
+            assert!(err.contains("XDRIVE"), "{proto}: {err}");
+        }
+    }
+
+    #[test]
+    fn xdrive_link_defaults_and_guards() {
+        // ps не задан → имя по умолчанию; остальные поля обязательны.
+        let (name, _) = parse(&xdrive_link(serde_json::json!({"v":1,
+            "service":"google-drive","folder":"F1","secrets":["a"],"id":"U1","enc":"ENC1"})))
+            .unwrap();
+        assert_eq!(name, "XDRIVE");
+
+        // secrets — непустой массив непустых строк (длина backend-специфична).
+        for secrets in [serde_json::json!([]), serde_json::json!(["a", ""])] {
+            assert!(parse(&xdrive_link(serde_json::json!({"v":1,
+                "service":"google-drive","folder":"F1","secrets":secrets,"id":"U1","enc":"ENC1"})))
+                .is_err());
+        }
     }
 
     #[test]
