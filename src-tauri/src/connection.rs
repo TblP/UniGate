@@ -953,6 +953,15 @@ fn exclude_endpoint_from_tun(cfg: &mut serde_json::Value, ips: &[std::net::IpAdd
 /// поэтому исключаем по имени процесса, а не по адресу. DNS шима оставляем на
 /// системном резолвере (`local`): иначе каждый запрос к API хранилища шёл бы
 /// через туннель, который этот же шим и поднимает.
+///
+/// Почему `process_name` надёжен на desktop (Windows И macOS), но НЕ на Android:
+/// релизный бинарник Xray-core собирается с `CGO_ENABLED=0` для всех desktop-ОС
+/// (release.yml Xray-core; =1 только для android). При CGO=0 Go использует
+/// pure-Go резолвер и открывает СОБСТВЕННЫЕ DNS-сокеты → владелец пакета = xray
+/// → `process_name` матчит (подтверждено вживую на Windows TUN). На Android
+/// (gomobile, cgo) резолв идёт через `getaddrinfo` → DNS-сокет владеет netd, а не
+/// приложение → owner-матч не срабатывает, поэтому там обход по ИМЕНИ хоста
+/// (`config::xdrive_android_dns_bypass`), а не по владельцу.
 fn apply_xdrive_direct_rules(cfg: &mut serde_json::Value, xray_name: &str) {
     let process_rule = serde_json::json!({ "process_name": [xray_name], "outbound": "direct" });
     if let Some(rules) = cfg

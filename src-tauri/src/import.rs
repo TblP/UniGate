@@ -332,8 +332,15 @@ fn xdrive_outbound(
     if uuid.is_empty() {
         return Err("XDRIVE: не указан id (UUID) транспорта".into());
     }
-    if secrets.is_empty() || secrets.iter().any(String::is_empty) {
-        return Err("XDRIVE: нужен непустой список secrets сервиса хранения".into());
+    // google-drive требует РОВНО 3 secrets в порядке ClientID, ClientSecret,
+    // RefreshToken (xray-core: transport_method.go и drive.go — `len != 3` →
+    // ошибка при core.New). Иначе профиль импортировался бы, но падал при каждом
+    // подключении, а починить его негде (import-only). Отсеиваем сразу.
+    if secrets.len() != 3 || secrets.iter().any(String::is_empty) {
+        return Err(
+            "XDRIVE: google-drive требует ровно 3 secrets (ClientID, ClientSecret, RefreshToken)"
+                .into(),
+        );
     }
     // Xray 26.11.9 не стартует XDRIVE без VLESS Encryption — отсеиваем до запуска ядра.
     // Сам mlkem-payload не проверяем: это забота Xray.
@@ -353,7 +360,8 @@ fn xdrive_outbound(
 }
 
 /// `secrets` из дескриптора/`xdriveSettings`: массив строк (нестроковые станут пустыми
-/// и будут отклонены валидацией). Длина не фиксируется — она backend-специфична.
+/// и будут отклонены валидацией). Для google-drive требуется ровно 3 элемента
+/// (ClientID/ClientSecret/RefreshToken) — проверяется в `xdrive_outbound`.
 fn xdrive_secrets(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .map(|list| {
@@ -1277,7 +1285,7 @@ mod tests {
         }
         // «Google Drive» (ровно как принимает Xray storage.go) — допустим.
         assert!(parse(&xdrive_link(serde_json::json!({"v":1,
-            "service":"Google Drive","folder":"F1","secrets":["a"],"id":"U1","enc":"ENC1"})))
+            "service":"Google Drive","folder":"F1","secrets":["a","b","c"],"id":"U1","enc":"ENC1"})))
             .is_ok());
     }
 
@@ -1285,7 +1293,7 @@ mod tests {
     fn xdrive_trims_structural_fields() {
         // Пробелы в дескрипторе не должны давать навсегда сломанный профиль.
         let (_, o) = parse(&xdrive_link(serde_json::json!({"v":1,
-            "service":" google-drive ","folder":" F1 ","secrets":["a"],"id":" U1 ","enc":" ENC1 "})))
+            "service":" google-drive ","folder":" F1 ","secrets":["a","b","c"],"id":" U1 ","enc":" ENC1 "})))
             .unwrap();
         match o {
             Outbound::Xdrive { service, remote_folder, uuid, encryption, .. } => {
@@ -1302,12 +1310,18 @@ mod tests {
     fn xdrive_link_defaults_and_guards() {
         // ps не задан → имя по умолчанию; остальные поля обязательны.
         let (name, _) = parse(&xdrive_link(serde_json::json!({"v":1,
-            "service":"google-drive","folder":"F1","secrets":["a"],"id":"U1","enc":"ENC1"})))
+            "service":"google-drive","folder":"F1","secrets":["a","b","c"],"id":"U1","enc":"ENC1"})))
             .unwrap();
         assert_eq!(name, "XDRIVE");
 
-        // secrets — непустой массив непустых строк (длина backend-специфична).
-        for secrets in [serde_json::json!([]), serde_json::json!(["a", ""])] {
+        // google-drive требует ровно 3 непустых secrets (ClientID/ClientSecret/RefreshToken).
+        for secrets in [
+            serde_json::json!([]),
+            serde_json::json!(["a"]),
+            serde_json::json!(["a", "b"]),
+            serde_json::json!(["a", "b", "c", "d"]),
+            serde_json::json!(["a", "b", ""]),
+        ] {
             assert!(parse(&xdrive_link(serde_json::json!({"v":1,
                 "service":"google-drive","folder":"F1","secrets":secrets,"id":"U1","enc":"ENC1"})))
                 .is_err());

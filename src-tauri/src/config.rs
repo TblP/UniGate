@@ -805,6 +805,17 @@ pub fn xray_xdrive_tun_shim(
 /// (`VpnService.protect`), а обход всего пакета UniGate увёл бы его собственный
 /// reqwest-трафик (обновление подписок/проверка обновлений) мимо туннеля —
 /// desktop исключает только процесс xray, не всё приложение.
+///
+/// ОГРАНИЧЕНИЯ (TODO polish, не blocking):
+/// - `local` = 77.88.8.8 (Яндекс.DNS). В сетях с фильтрацией стороннего DNS
+///   (отели/некоторые операторы) резолв этих хостов недоступен → XDRIVE не
+///   подключится. Робастный фикс — предрезолв двух хостов в Rust ДО подъёма TUN
+///   (как XHTTP-ветка android/connection.rs) + hosts-DNS-сервер вместо `local`;
+///   пока зависимость документирована (на Beeline LTE 77.88.8.8 доступен).
+/// - Набор из двух хостов полон для текущего xray (drive.go:40-42). Если Google
+///   ответит редиректом `alt=media` на другой хост (напр. googleusercontent.com),
+///   его DNS не обойдён → петля. Для малых packet-файлов XDRIVE редиректа нет;
+///   при апгрейде Xray сверять набор хостов с drive.go.
 pub fn xdrive_android_dns_bypass(cfg: &mut Value) {
     let dns_rule = json!({
         "domain": ["www.googleapis.com", "oauth2.googleapis.com"],
