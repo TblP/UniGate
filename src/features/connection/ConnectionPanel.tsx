@@ -17,6 +17,8 @@ function shareFormats(outbound: Outbound): ShareFormat[] {
 }
 
 function serverAddress(profile: Profile): string {
+  // XDRIVE ходит в storage API, host:port у него нет — показываем имя сервиса
+  if (profile.outbound.type === "xdrive") return profile.outbound.service;
   return `${profile.outbound.server}:${profile.outbound.port}`;
 }
 
@@ -139,6 +141,9 @@ export function ConnectionPanel() {
                 </button>
               ))}
             </div>
+          )}
+          {shared && profiles.find((p) => p.id === shared.id)?.outbound.type === "xdrive" && (
+            <p className="warn">{t("connection.shareSecretsWarning")}</p>
           )}
           <textarea className="import-input" readOnly rows={shared.format === "json" ? 8 : 3} value={shared.content} />
           {shared.format === "link" && <ProfileQr key={shared.id} value={shared.content} t={t} />}

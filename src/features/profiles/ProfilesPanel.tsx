@@ -9,6 +9,8 @@ import { ProfileQr } from "../../components/ProfileQr";
 import { ProfileEditorModal } from "../../components/ProfileEditorModal";
 
 function outboundSummary(o: Outbound): string {
+  // XDRIVE — транспорт поверх storage API: адреса host:port нет, показываем сервис
+  if (o.type === "xdrive") return `XDRIVE · ${o.service}`;
   const addr = `${o.server}:${o.port}`;
   switch (o.type) {
     case "socks":
@@ -44,6 +46,8 @@ function hasAuth(o: Outbound): boolean {
     case "vmess":
       return !!o.uuid;
     case "amnezia_wg":
+    case "xdrive":
+      // у AmneziaWG — ключи в конфиге, у XDRIVE — secrets + uuid
       return true;
     default:
       return !!o.password;
@@ -158,6 +162,9 @@ export function ProfilesPanel() {
                 </button>
               ))}
             </div>
+          )}
+          {profiles.find((p) => p.id === shared.id)?.outbound.type === "xdrive" && (
+            <p className="warn">{t("connection.shareSecretsWarning")}</p>
           )}
           <textarea
             className="import-input"

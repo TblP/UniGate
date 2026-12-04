@@ -57,6 +57,7 @@ const PROTOCOL_LABEL: Record<Outbound["type"], string> = {
   naive: "NaïveProxy",
   tuic: "TUIC",
   amnezia_wg: "AmneziaWG",
+  xdrive: "XDRIVE",
 };
 
 const APP_MODE_LABEL: Record<AppMode, string> = {
@@ -172,6 +173,8 @@ function applyTheme(theme: Theme) {
 }
 
 function serverAddress(profile: Profile) {
+  // XDRIVE ходит в storage API, host:port у него нет — показываем имя сервиса
+  if (profile.outbound.type === "xdrive") return profile.outbound.service;
   return `${profile.outbound.server}:${profile.outbound.port}`;
 }
 

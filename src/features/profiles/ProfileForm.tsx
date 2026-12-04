@@ -13,7 +13,13 @@ interface Props {
 
 export function ProfileForm({ initial, onSubmit, onCancel }: Props) {
   const { t } = useI18n();
-  const o = initial?.outbound;
+  // Форма умеет только socks/http/hysteria2 — остальные (xdrive и т.п.) отсекаем,
+  // чтобы у `o` остались поля server/port.
+  const raw = initial?.outbound;
+  const o =
+    raw && (raw.type === "socks" || raw.type === "http" || raw.type === "hysteria2")
+      ? raw
+      : undefined;
   const hasAuth = o?.type === "socks" || o?.type === "http";
 
   const [name, setName] = useState(initial?.name ?? "");
