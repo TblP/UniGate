@@ -3,7 +3,7 @@
 //! Пока подключение активно — раз в секунду опрашиваем `/connections`,
 //! берём суммарные байты, считаем скорость как разницу и шлём событие `traffic`.
 
-use crate::config::{CLASH_API_PORT, XRAY_TRAFFIC_TAG};
+use crate::config::XRAY_TRAFFIC_TAG;
 use crate::connection;
 use serde::Serialize;
 use serde_json::Value;
@@ -60,21 +60,24 @@ pub struct Traffic {
 }
 
 /// Запускает фоновый опрос статистики; живёт, пока состояние == Connected.
+/// `port` — Clash API текущей сессии (desktop выбирает случайный порт на
+/// подключение; Android передаёт `CLASH_API_PORT`).
 pub fn start_polling(
     app: AppHandle,
     #[cfg(not(target_os = "android"))] secret: String,
+    port: u16,
 ) {
     start_polling_for(
         app,
         Source::SingBox,
         #[cfg(not(target_os = "android"))]
         Some(secret),
-        CLASH_API_PORT,
+        port,
     );
 }
 
 /// `port` — локальный HTTP-эндпоинт метрик ядра. У sing-box это Clash API
-/// (`CLASH_API_PORT`), у Xray — случайный высокий порт сессии (у его metrics
+/// (порт сессии), у Xray — случайный высокий порт сессии (у его metrics
 /// нет авторизации, см. `connection::connect`).
 pub fn start_polling_for(
     app: AppHandle,

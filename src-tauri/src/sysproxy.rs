@@ -6,6 +6,100 @@
 //! Phase 10: macOS — через `networksetup` (web/secure/socks-прокси на активном
 //! сетевом сервисе). Тоже без прав администратора. Прочие ОС (Linux) — заглушки.
 
+/// true, если адрес прокси указывает на loopback (`127.0.0.1`, `localhost`,
+/// `::1`). Порт намеренно игнорируется: локальный порт UniGate выбирается
+/// случайно на каждую сессию, поэтому «наш» прокси определяется по хосту.
+///
+/// Понимает как один адрес (`127.0.0.1:2080`, `localhost`, `[::1]:1234`), так и
+/// список Windows `ProxyServer` (`http=127.0.0.1:2080;https=127.0.0.1:2080`).
+/// Возвращает true, если на loopback указывает хотя бы одна запись.
+#[cfg(test)]
+fn proxy_host_is_loopback(server: &str) -> bool {
+    server.split(';').any(|entry| {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return false;
+        }
+        // "scheme=host:port" — берём только значение.
+        let addr = match entry.rsplit_once('=') {
+            Some((_, value)) => value.trim(),
+            None => entry,
+        };
+        let host = if let Some(rest) = addr.strip_prefix('[') {
+            // IPv6 в скобках: "[::1]:2080" -> "::1"
+            rest.split(']').next().unwrap_or("")
+        } else if addr.matches(':').count() > 1 {
+            // IPv6 без скобок/порта ("::1") — порт не отделяем.
+            addr
+        } else {
+            match addr.rsplit_once(':') {
+                // "127.0.0.1:2080" -> "127.0.0.1"
+                Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+                _ => addr,
+            }
+        };
+        host.eq_ignore_ascii_case("127.0.0.1")
+            || host.eq_ignore_ascii_case("localhost")
+            || host == "::1"
+    })
+}
+
+/// Диапазон, из которого `SessionPorts` выбирает локальные порты на сессию.
+const SESSION_PORT_RANGE: std::ops::RangeInclusive<u16> = 20000..=60000;
+/// Прежние фиксированные локальные порты UniGate (до рандомизации).
+const LEGACY_LOCAL_PORTS: [u16; 4] = [2080, 2081, 2082, 9090];
+
+/// Порт из записи `[scheme=]host:port`, если хост — loopback. `None`, если это
+/// не loopback или порт не распознан (тогда запись не считаем своей).
+#[cfg_attr(
+    not(any(windows, target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn loopback_entry_port(entry: &str) -> Option<u16> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    let addr = match entry.rsplit_once('=') {
+        Some((_, value)) => value.trim(),
+        None => entry,
+    };
+    let (host, port) = if let Some(rest) = addr.strip_prefix('[') {
+        // "[::1]:2080" -> host "::1", port 2080
+        let (h, after) = rest.split_once(']')?;
+        (h, after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()))
+    } else if addr.matches(':').count() > 1 {
+        // Голый IPv6 ("::1") без порта.
+        (addr, None)
+    } else {
+        match addr.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p.parse::<u16>().ok()),
+            _ => (addr, None),
+        }
+    };
+    let loopback = host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "::1";
+    if loopback {
+        port
+    } else {
+        None
+    }
+}
+
+/// true, только если loopback-прокси стоит на «нашем» порту — сессионном
+/// (20000..=60000) или прежнем фиксированном. Так reconcile снимает залипший
+/// прокси UniGate, но НЕ трогает чужой локальный прокси на 127.0.0.1:1080 и т.п.
+#[cfg_attr(
+    not(any(windows, target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn is_our_local_proxy(server: &str) -> bool {
+    server.split(';').filter_map(loopback_entry_port).any(|port| {
+        SESSION_PORT_RANGE.contains(&port) || LEGACY_LOCAL_PORTS.contains(&port)
+    })
+}
+
 #[cfg(windows)]
 mod imp {
     use winreg::enums::*;
@@ -58,6 +152,15 @@ mod imp {
         let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
         let server: String = key.get_value("ProxyServer").unwrap_or_default();
         enabled == 1 && server == format!("127.0.0.1:{port}")
+    }
+
+    /// true, если системный прокси включён и указывает на loopback на «нашем» порту
+    /// (сессионный диапазон/legacy).
+    pub fn is_local_proxy() -> bool {
+        let Ok(key) = open() else { return false };
+        let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+        let server: String = key.get_value("ProxyServer").unwrap_or_default();
+        enabled == 1 && super::is_our_local_proxy(&server)
     }
 }
 
@@ -280,6 +383,35 @@ mod imp {
         }
         false
     }
+
+    /// true, если на любом сервисе включён прокси на loopback-хост НА НАШЕМ порту
+    /// (сессионный диапазон/legacy): так выглядит «зависший» системный прокси
+    /// UniGate после краха, даже если конкретный порт той сессии уже неизвестен.
+    pub fn is_local_proxy() -> bool {
+        for service in hardware_services() {
+            for get in ["-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy"] {
+                let Some(info) = output(&[get, &service]) else {
+                    continue;
+                };
+                let enabled = info.lines().any(|l| l.trim() == "Enabled: Yes");
+                // networksetup печатает хост и порт РАЗДЕЛЬНЫМИ строками:
+                //   Server: 127.0.0.1
+                //   Port: 2080
+                let server = info
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("Server: "))
+                    .unwrap_or("");
+                let port = info
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("Port: "))
+                    .unwrap_or("");
+                if enabled && super::is_our_local_proxy(&format!("{server}:{port}")) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -293,6 +425,50 @@ mod imp {
     pub fn is_enabled_for(_port: u16) -> bool {
         false
     }
+    pub fn is_local_proxy() -> bool {
+        false
+    }
 }
 
-pub use imp::{disable, enable, is_enabled_for};
+pub use imp::{disable, enable, is_enabled_for, is_local_proxy};
+
+#[cfg(test)]
+mod tests {
+    use super::{is_our_local_proxy, loopback_entry_port, proxy_host_is_loopback};
+
+    #[test]
+    fn loopback_proxy_detection_covers_single_and_list_forms() {
+        // наш обычный вид
+        assert!(proxy_host_is_loopback("127.0.0.1:2080"));
+        assert!(proxy_host_is_loopback("127.0.0.1:47311"));
+        // windows-список scheme=host:port
+        assert!(proxy_host_is_loopback(
+            "http=127.0.0.1:2080;https=127.0.0.1:2080"
+        ));
+        assert!(proxy_host_is_loopback("localhost"));
+        assert!(proxy_host_is_loopback("[::1]:1234"));
+        // чужой/внешний прокси не считаем своим
+        assert!(!proxy_host_is_loopback("10.0.0.1:3128"));
+        assert!(!proxy_host_is_loopback("proxy.example.com:8080"));
+        assert!(!proxy_host_is_loopback(""));
+    }
+
+    #[test]
+    fn our_local_proxy_is_port_aware() {
+        // наши порты (сессионный диапазон + legacy) — снимаем залипший прокси
+        assert!(is_our_local_proxy("127.0.0.1:2080"));
+        assert!(is_our_local_proxy("127.0.0.1:9090"));
+        assert!(is_our_local_proxy("127.0.0.1:47311"));
+        assert!(is_our_local_proxy("http=127.0.0.1:47311;https=127.0.0.1:47311"));
+        // ЧУЖОЙ локальный прокси (nekoray/Hiddify/корпоративный) не трогаем
+        assert!(!is_our_local_proxy("127.0.0.1:1080"));
+        assert!(!is_our_local_proxy("http=127.0.0.1:1080;https=127.0.0.1:1080"));
+        assert!(!is_our_local_proxy("127.0.0.1:8080"));
+        assert!(!is_our_local_proxy("10.0.0.1:3128"));
+        assert!(!is_our_local_proxy(""));
+        // порт из записи извлекается (loopback — да, внешний — нет)
+        assert_eq!(loopback_entry_port("[::1]:47311"), Some(47311));
+        assert_eq!(loopback_entry_port("127.0.0.1:2080"), Some(2080));
+        assert_eq!(loopback_entry_port("10.0.0.1:3128"), None);
+    }
+}

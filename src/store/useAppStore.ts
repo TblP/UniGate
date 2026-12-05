@@ -169,7 +169,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ connection: { state: "connecting" }, traffic: null });
     try {
       const state = await ipc.connect(id);
-      set({ connection: state });
+      // Порт локального прокси выбирается на каждое подключение — адрес из
+      // init() к этому моменту уже устарел, поэтому перечитываем его.
+      const localProxy =
+        state.state === "connected" ? await ipc.localProxyAddr() : get().localProxy;
+      set({ connection: state, localProxy });
     } catch (e) {
       set({ connection: { state: "error", message: String(e) } });
     }

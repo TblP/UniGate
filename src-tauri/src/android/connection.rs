@@ -130,7 +130,7 @@ pub async fn get_connection_state(app: AppHandle) -> ConnectionState {
     };
     set_state(&app, state.clone());
     if matches!(&state, ConnectionState::Connected) && !was_connected {
-        crate::stats::start_polling(app);
+        crate::stats::start_polling(app, crate::config::CLASH_API_PORT);
     }
     state
 }
@@ -404,7 +404,7 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     }
 
     set_state(&app, ConnectionState::Connected);
-    crate::stats::start_polling(app.clone());
+    crate::stats::start_polling(app.clone(), crate::config::CLASH_API_PORT);
     Ok(ConnectionState::Connected)
 }
 

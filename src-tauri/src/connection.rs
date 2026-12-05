@@ -6,15 +6,22 @@
 
 use crate::models::{validate_tls, ConnectionState, Mode, Outbound};
 use crate::{config, elevation, profiles, settings, stats, storage, sysproxy};
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
-/// Порт локального mixed-inbound (proxy mode). Phase 3 — фиксированный.
+/// Порт локального mixed-inbound по умолчанию (fallback; desktop выбирает
+/// случайный порт на каждую сессию — см. [`SessionPorts`]).
 pub const LOCAL_PORT: u16 = 2080;
-/// Порт локального SOCKS5 у awg-shim (userspace AmneziaWG). Фиксированный.
+/// Порт локального SOCKS5 у awg-shim по умолчанию (fallback; desktop — сессия).
 pub const SHIM_PORT: u16 = 2081;
+/// Порт локального SOCKS5 у Xray-шима в TUN по умолчанию (fallback).
+pub const XRAY_SHIM_PORT: u16 = 2082;
+/// Файл с портами прошлой сессии: нужен, чтобы на старте отличить «зависший»
+/// системный прокси UniGate (случайный порт) от чужого локального прокси.
+const SESSION_FILE: &str = "session.json";
 /// Конфиг для awg-shim (тот же .conf, что у legacy-движка, но своё имя файла).
 const SHIM_CONF: &str = "awg-shim.conf";
 const XRAY_TUN_CONF: &str = "xray-tun-config.json";
@@ -55,7 +62,67 @@ pub struct ConnState {
     /// сигнальным файлом, не через CommandChild).
     #[cfg(target_os = "macos")]
     tun_root_pid: Option<u32>,
+    /// Порты локальных слушателей текущей сессии (нужны `local_proxy_addr`).
+    ports: SessionPorts,
     state: ConnectionState,
+}
+
+/// Порты локальных слушателей текущей сессии (desktop). Каждый `connect`
+/// выбирает новые свободные порты в 20000..60000: неавторизованный
+/// mixed-inbound и Clash API не должны жить на well-known 2080/9090, а
+/// парольные шимы — на 2081/2082. Порты остаются только на loopback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionPorts {
+    /// mixed-inbound sing-box (proxy mode) или SOCKS5 Xray (XHTTP/XDRIVE).
+    pub local: u16,
+    /// Clash API sing-box (статистика).
+    pub clash: u16,
+    /// SOCKS5 awg-shim (AmneziaWG через sing-box).
+    pub shim: u16,
+    /// SOCKS5 Xray-шима в TUN (XHTTP/XDRIVE).
+    pub xray_shim: u16,
+    /// metrics Xray (только proxy-mode Xray; у его метрик нет авторизации).
+    pub xray_metrics: u16,
+}
+
+impl Default for SessionPorts {
+    fn default() -> Self {
+        Self {
+            local: LOCAL_PORT,
+            clash: config::CLASH_API_PORT,
+            shim: SHIM_PORT,
+            xray_shim: XRAY_SHIM_PORT,
+            xray_metrics: 0,
+        }
+    }
+}
+
+impl SessionPorts {
+    /// Выбирает случайные непересекающиеся порты на текущую сессию.
+    pub fn allocate() -> Self {
+        let mut used: Vec<u16> = Vec::with_capacity(5);
+        let mut next = || unique_port(&mut used);
+        Self {
+            local: next(),
+            clash: next(),
+            shim: next(),
+            xray_shim: next(),
+            xray_metrics: next(),
+        }
+    }
+}
+
+/// Случайный высокий порт, которого ещё нет в `used` (bind-probe в
+/// `random_high_port` уже гарантирует, что порт свободен прямо сейчас).
+fn unique_port(used: &mut Vec<u16>) -> u16 {
+    loop {
+        let port = random_high_port();
+        if !used.contains(&port) {
+            used.push(port);
+            return port;
+        }
+    }
 }
 
 pub struct Connection(pub Mutex<ConnState>);
@@ -106,23 +173,57 @@ impl Connection {
 /// На старте: если мы (ещё) не подключены, а системный прокси указывает на наш
 /// локальный порт — значит остался после нештатного выхода/краха. Снимаем его,
 /// чтобы не сломать пользователю интернет мёртвым прокси.
-pub fn reconcile_startup(_app: &AppHandle) {
-    if sysproxy::is_enabled_for(LOCAL_PORT) {
+///
+/// Порт теперь случайный, поэтому источник истины — `session.json` (пишется
+/// перед включением прокси). Если файла нет (краш до записи или старая версия
+/// с фиксированным 2080), ориентируемся на loopback-хост И «наш» порт
+/// (сессионный диапазон/legacy) — чужой локальный прокси не трогаем.
+pub fn reconcile_startup(app: &AppHandle) {
+    let stale = match read_session_ports(app) {
+        Some(ports) => sysproxy::is_enabled_for(ports.local),
+        None => sysproxy::is_local_proxy(),
+    };
+    if stale {
         let _ = sysproxy::disable();
     }
-    kill_orphan_xray(_app);
+    clear_session_ports(app);
+    kill_orphan_xray(app);
     // macOS: убираем «застрявшие» сигнальные файлы после жёсткого краша GUI —
     // тогда оставшийся root-watcher (если жив) сам завершит sing-box/awg-тоннель.
     #[cfg(target_os = "macos")]
     for sentinel in [TUN_SENTINEL, AWG_SENTINEL] {
-        if let Ok(sent) = storage::path(_app, sentinel) {
+        if let Ok(sent) = storage::path(app, sentinel) {
             let _ = std::fs::remove_file(sent);
         }
     }
     // macOS: если каталог настроек создавался под sudo — чиним владельца,
     // иначе обычный (не-root) запуск не может ничего сохранять.
     #[cfg(target_os = "macos")]
-    heal_config_dir_ownership(_app);
+    heal_config_dir_ownership(app);
+}
+
+/// Порты прошлой сессии с диска (`None` — файла нет/битый). Нужны только для
+/// реконсиляции системного прокси: сравнить его порт с последним нашим.
+fn read_session_ports(app: &AppHandle) -> Option<SessionPorts> {
+    let path = storage::path(app, SESSION_FILE).ok()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<SessionPorts>(&raw)
+        .ok()
+        .filter(|ports| ports.local != 0)
+}
+
+/// Запоминает порты сессии ДО включения системного прокси: если приложение
+/// упадёт, следующий запуск снимет прокси именно с этого порта.
+fn write_session_ports(app: &AppHandle, ports: &SessionPorts) {
+    if let Err(e) = storage::write_json(app, SESSION_FILE, ports) {
+        eprintln!("[session] не удалось сохранить порты сессии: {e}");
+    }
+}
+
+fn clear_session_ports(app: &AppHandle) {
+    if let Ok(path) = storage::path(app, SESSION_FILE) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// macOS: после запуска приложения через `sudo` файлы в App Support остаются
@@ -214,6 +315,7 @@ pub fn cleanup(app: &AppHandle) {
         }
     }
     let _ = sysproxy::disable();
+    clear_session_ports(app);
 }
 
 /// Путь к amneziawg.exe. ВАЖНО: запускаем именно ту копию, рядом с которой лежит
@@ -379,7 +481,11 @@ fn kill_orphan_xray(app: &AppHandle) {
     }
 }
 
-async fn start_xray_shim(app: &AppHandle, cfg: &serde_json::Value) -> Result<std::process::Child, String> {
+async fn start_xray_shim(
+    app: &AppHandle,
+    cfg: &serde_json::Value,
+    port: u16,
+) -> Result<std::process::Child, String> {
     let exe = xray_exe().ok_or("Xray не найден рядом с UniGate")?;
     // Конфиг XDRIVE содержит Google-секреты — пишем с правами 0600 (Unix).
     storage::write_secret(app, XRAY_TUN_CONF, cfg)?;
@@ -399,7 +505,7 @@ async fn start_xray_shim(app: &AppHandle, cfg: &serde_json::Value) -> Result<std
         if let Ok(pid_path) = storage::path(app, XRAY_PID_FILE) {
             let _ = std::fs::write(pid_path, child.id().to_string());
         }
-        let ready = wait_tcp_ready(SHIM_PORT, std::time::Duration::from_secs(3), || {
+        let ready = wait_tcp_ready(port, std::time::Duration::from_secs(3), || {
             matches!(child.try_wait(), Ok(None))
         })
         .await;
@@ -419,7 +525,12 @@ async fn start_xray_shim(app: &AppHandle, cfg: &serde_json::Value) -> Result<std
 /// Запускает awg-shim: пишет .conf, стартует процесс со stdin-пайпом (умер
 /// UniGate → закрылся пайп → шим выходит сам) и ждёт строку `READY` — к этому
 /// моменту endpoint разрезолвлен и SOCKS5 слушает. Ошибка старта — из stderr.
-async fn start_awg_shim(app: &AppHandle, conf: &str, password: &str) -> Result<std::process::Child, String> {
+async fn start_awg_shim(
+    app: &AppHandle,
+    conf: &str,
+    password: &str,
+    port: u16,
+) -> Result<std::process::Child, String> {
     let exe = awg_shim_exe().ok_or("awg-shim не найден рядом с приложением")?;
     // .conf содержит приватный ключ — пишем атомарно с правами 0600 (Unix).
     let conf_path = storage::write_text_secret(app, SHIM_CONF, conf)?;
@@ -428,7 +539,7 @@ async fn start_awg_shim(app: &AppHandle, conf: &str, password: &str) -> Result<s
     cmd.arg("--conf")
         .arg(&conf_path)
         .arg("--listen")
-        .arg(format!("127.0.0.1:{SHIM_PORT}"))
+        .arg(format!("127.0.0.1:{port}"))
         .arg("--require-auth")
         .env("UNIGATE_AWG_SHIM_PASSWORD", password)
         .stdin(std::process::Stdio::piped())
@@ -1203,10 +1314,21 @@ pub fn is_connected(app: &AppHandle) -> bool {
     matches!(get_connection_state(app.clone()), ConnectionState::Connected)
 }
 
-/// Возвращает адрес локального прокси (для ручной проверки/отображения).
+/// Возвращает адрес локального прокси текущей сессии (для ручной
+/// проверки/отображения). Порт случайный на каждое подключение, поэтому берём
+/// его из состояния, а не из константы.
 #[tauri::command]
-pub fn local_proxy_addr() -> String {
-    format!("127.0.0.1:{LOCAL_PORT}")
+pub fn local_proxy_addr(app: AppHandle) -> String {
+    let port = app
+        .try_state::<Connection>()
+        .and_then(|conn| conn.0.lock().ok().map(|guard| guard.ports.local))
+        .filter(|port| *port != 0)
+        .unwrap_or(LOCAL_PORT);
+    local_proxy_addr_for(port)
+}
+
+fn local_proxy_addr_for(port: u16) -> String {
+    format!("127.0.0.1:{port}")
 }
 
 /// Windows + совместная работа с другим VPN: sing-box назначает TUN-адаптеру
@@ -1333,6 +1455,16 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
 
     set_state(&app, ConnectionState::Connecting);
 
+    // Локальные порты этой сессии: ни один слушатель не остаётся на
+    // well-known порту (2080/2081/2082/9090). Держим их в состоянии, чтобы
+    // `local_proxy_addr` отдавал актуальный адрес.
+    let ports = SessionPorts::allocate();
+    if let Some(conn) = app.try_state::<Connection>() {
+        if let Ok(mut guard) = conn.0.lock() {
+            guard.ports = ports;
+        }
+    }
+
     // Актуальная кэшированная geoip-ru.srs для RU-обхода.
     // При офлайне остаётся прежний кэш/встроенная база.
     let geoip = if mode == Mode::Tun && settings.routing.bypass_ru {
@@ -1409,14 +1541,14 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     // Профиль для генератора: AmneziaWG через шим для sing-box — обычный
     // SOCKS5-outbound на localhost
     let mut gen_profile = profile.clone();
-    // Шим Xray поднимает локальный SOCKS5 на SHIM_PORT. IP endpoint нужен
-    // только XHTTP (исключение из маршрутов TUN); у XDRIVE своего сервера нет.
+    // Шим Xray поднимает локальный SOCKS5 на случайном порту сессии. IP endpoint
+    // нужен только XHTTP (исключение из маршрутов TUN); у XDRIVE сервера нет.
     let xray_shim: Option<(Option<std::net::IpAddr>, serde_json::Value)> = if xray_tun {
         let result: Result<Option<(Option<std::net::IpAddr>, serde_json::Value)>, String> = if xdrive {
             let password = uuid::Uuid::new_v4().to_string();
-            config::xray_xdrive_tun_shim(&profile.outbound, SHIM_PORT, &password).map(|cfg| {
+            config::xray_xdrive_tun_shim(&profile.outbound, ports.xray_shim, &password).map(|cfg| {
                 gen_profile.outbound = Outbound::Socks {
-                    server: "127.0.0.1".into(), port: SHIM_PORT,
+                    server: "127.0.0.1".into(), port: ports.xray_shim,
                     username: Some("unigate".into()), password: Some(password),
                 };
                 Some((None, cfg))
@@ -1428,9 +1560,9 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
                 .ok_or("Не удалось определить IP XHTTP-сервера до запуска TUN".to_string())
                 .and_then(|ip| {
                     let password = uuid::Uuid::new_v4().to_string();
-                    let cfg = config::xray_xhttp_tun_shim(&profile.outbound, SHIM_PORT, ip, &password)?;
+                    let cfg = config::xray_xhttp_tun_shim(&profile.outbound, ports.xray_shim, ip, &password)?;
                     gen_profile.outbound = Outbound::Socks {
-                        server: "127.0.0.1".into(), port: SHIM_PORT,
+                        server: "127.0.0.1".into(), port: ports.xray_shim,
                         username: Some("unigate".into()), password: Some(password),
                     };
                     Ok(Some((Some(ip), cfg)))
@@ -1444,7 +1576,7 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     if let Some(password) = &awg_password {
         gen_profile.outbound = Outbound::Socks {
             server: "127.0.0.1".into(),
-            port: SHIM_PORT,
+            port: ports.shim,
             username: Some("unigate".into()),
             password: Some(password.clone()),
         };
@@ -1453,9 +1585,9 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     // генерируем и пишем рабочий конфиг
     let mut cfg = if xray_proxy {
         let generated = if xdrive {
-            config::xray_xdrive(&profile.outbound, LOCAL_PORT)
+            config::xray_xdrive(&profile.outbound, ports.local)
         } else {
-            config::xray_xhttp(&profile.outbound, LOCAL_PORT)
+            config::xray_xhttp(&profile.outbound, ports.local)
         };
         generated.inspect_err(|message| {
             set_state(&app, ConnectionState::Error { message: message.clone() });
@@ -1463,7 +1595,8 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     } else { config::generate_with_vpn_routes(
         &gen_profile,
         mode,
-        LOCAL_PORT,
+        ports.local,
+        ports.clash,
         &settings.routing,
         geoip.as_deref(),
         &bootstrap_ips,
@@ -1542,11 +1675,12 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
         });
     }
     // Metrics Xray не имеют авторизации: слушаем случайный высокий порт этой
-    // сессии. У sing-box остаётся прежний Clash API на CLASH_API_PORT.
+    // сессии. Clash API sing-box (тоже случайный) защищён токеном, но порт
+    // больше не выдаёт наличие UniGate.
     let xray_metrics_port = if xray_proxy {
-        random_high_port()
+        ports.xray_metrics
     } else {
-        config::CLASH_API_PORT
+        ports.clash
     };
     if xray_proxy {
         config::enable_xray_traffic(&mut cfg, xray_metrics_port);
@@ -1558,21 +1692,30 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     }
     let path = storage::path(&app, RUNNING_CONFIG)?;
 
-    // Пре-флайт: ядро слушает Clash API (9090), а в proxy-режиме ещё и 2080.
+    // Пре-флайт: проверяем ровно те порты, которые откроет эта сессия.
     // Порт может быть занят предыдущим ядром, которое завершается асинхронно
     // (root-ядро macOS TUN убивает watcher с задержкой), или чужим процессом —
-    // тогда sing-box падает с невнятным «код 1». Ждём до 3 с и говорим внятно.
+    // тогда ядро падает с невнятным «код 1». Ждём до 3 с и говорим внятно.
     // Сирота-Xray от аварийной сессии держал бы порт шима — добиваем заранее.
     kill_orphan_xray(&app);
     {
-        let mut ports = vec![xray_metrics_port];
+        let mut ports_to_check: Vec<u16> = Vec::new();
         if mode == Mode::Proxy {
-            ports.push(LOCAL_PORT);
+            ports_to_check.push(ports.local);
         }
-        if awg_shim || xray_tun {
-            ports.push(SHIM_PORT);
+        if xray_proxy {
+            ports_to_check.push(ports.xray_metrics);
+        } else {
+            ports_to_check.push(ports.clash);
         }
-        for port in ports {
+        if awg_shim {
+            ports_to_check.push(ports.shim);
+        }
+        if xray_tun {
+            ports_to_check.push(ports.xray_shim);
+        }
+        ports_to_check.dedup();
+        for port in ports_to_check {
             if !wait_port_free(port, std::time::Duration::from_secs(3)).await {
                 let msg = format!(
                     "порт 127.0.0.1:{port} занят другим процессом (возможно, предыдущее ядро ещё завершается) — попробуйте ещё раз"
@@ -1587,14 +1730,14 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     // резолвером (наш TUN ещё не активен) и начинает слушать SOCKS5
     let mut shim_child: Option<std::process::Child> = None;
     if let Some((_, cfg)) = &xray_shim {
-        shim_child = Some(start_xray_shim(&app, cfg).await.inspect_err(|message| {
+        shim_child = Some(start_xray_shim(&app, cfg, ports.xray_shim).await.inspect_err(|message| {
             set_state(&app, ConnectionState::Error { message: message.clone() });
         })?);
     }
     if awg_shim {
         if let Outbound::AmneziaWg { config: conf, .. } = &profile.outbound {
             let password = awg_password.as_deref().expect("AWG shim password");
-            match start_awg_shim(&app, shim_config.as_deref().unwrap_or(conf), password).await {
+            match start_awg_shim(&app, shim_config.as_deref().unwrap_or(conf), password, ports.shim).await {
                 Ok(c) => shim_child = Some(c),
                 Err(e) => {
                     set_state(&app, ConnectionState::Error { message: e.clone() });
@@ -1606,8 +1749,8 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
 
     // macOS + TUN: sing-box нужен root (создать utun + маршруты).
     // Важно попасть сюда уже ПОСЛЕ старта awg-shim: root sing-box получает
-    // готовый SOCKS5 на 127.0.0.1:2081. Handle шима храним в state, потому
-    // что root-процесс sing-box не является нашим CommandChild.
+    // готовый SOCKS5 на 127.0.0.1:<случайный порт сессии>. Handle шима храним в
+    // state, потому что root-процесс sing-box не является нашим CommandChild.
     #[cfg(target_os = "macos")]
     if mode == Mode::Tun && !elevation::is_elevated() {
         if let Some(shim) = shim_child.take() {
@@ -1615,7 +1758,7 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
             let mut guard = conn.0.lock().map_err(|e| e.to_string())?;
             guard.shim = Some(shim);
         }
-        let result = connect_tun_macos(&app, &path, clash_secret);
+        let result = connect_tun_macos(&app, &path, clash_secret, ports.clash);
         if result.is_err() {
             kill_shim(&app);
         }
@@ -1646,7 +1789,7 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     };
 
     if xray_proxy {
-        let ready = wait_tcp_ready(LOCAL_PORT, std::time::Duration::from_secs(3), || true).await;
+        let ready = wait_tcp_ready(ports.local, std::time::Duration::from_secs(3), || true).await;
         if !ready {
             let _ = child.kill();
             // что Xray успел напечатать до смерти (ошибка конфига, занятый порт)
@@ -1696,7 +1839,10 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
 
     // системный прокси ставим только в proxy-режиме (в TUN роутит сам адаптер)
     if mode == Mode::Proxy {
-        if let Err(e) = sysproxy::enable(LOCAL_PORT) {
+        // Сначала запоминаем порт: если приложение упадёт между этим шагом и
+        // снятием прокси, следующий запуск снимет прокси именно с него.
+        write_session_ports(&app, &ports);
+        if let Err(e) = sysproxy::enable(ports.local) {
             eprintln!("не удалось включить системный прокси: {e}");
         }
     }
@@ -1706,7 +1852,7 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     if xray_proxy {
         stats::start_polling_for(app.clone(), stats::Source::Xray, None, xray_metrics_port);
     } else {
-        stats::start_polling(app.clone(), clash_secret);
+        stats::start_polling(app.clone(), clash_secret, ports.clash);
     }
 
     // следим за неожиданным завершением процесса
@@ -1775,6 +1921,7 @@ fn connect_tun_macos(
     app: &AppHandle,
     cfg_path: &std::path::Path,
     clash_secret: String,
+    clash_port: u16,
 ) -> Result<ConnectionState, String> {
     let fail = |app: &AppHandle, msg: String| -> Result<ConnectionState, String> {
         set_state(app, ConnectionState::Error { message: msg.clone() });
@@ -1821,7 +1968,7 @@ fn connect_tun_macos(
         guard.state = ConnectionState::Connected;
     }
     let _ = app.emit(EVENT, ConnectionState::Connected);
-    stats::start_polling(app.clone(), clash_secret);
+    stats::start_polling(app.clone(), clash_secret, clash_port);
 
     // Следим за root-процессом: CommandChild-событий у него нет, поэтому поллим
     // PID. Если ядро умерло, а мы всё ещё «Connected» — показываем ошибку с логом.
@@ -2163,9 +2310,9 @@ pub async fn disconnect(app: AppHandle) -> Result<ConnectionState, String> {
         }
     }
     // macOS TUN: удаляем сигнальный файл — root-watcher сам убьёт sing-box (без
-    // пароля). ВАЖНО дождаться реальной смерти ядра: оно держит порт Clash API
-    // (9090), и мгновенный reconnect (например, в proxy-режиме) иначе падает с
-    // «address already in use».
+    // пароля). ВАЖНО дождаться реальной смерти ядра: оно держит порты сессии
+    // (Clash API и, в proxy-режиме, локальный прокси), и мгновенный reconnect
+    // иначе падает с «address already in use».
     #[cfg(target_os = "macos")]
     {
         let pid = {
@@ -2189,6 +2336,8 @@ pub async fn disconnect(app: AppHandle) -> Result<ConnectionState, String> {
     if let Err(e) = sysproxy::disable() {
         eprintln!("не удалось снять системный прокси: {e}");
     }
+    // Прокси снят — последний локальный порт больше не нужен.
+    clear_session_ports(&app);
 
     // Конфиг Xray (XDRIVE) с Google-секретами после остановки ядра не нужен.
     if let Ok(path) = storage::path(&app, XRAY_TUN_CONF) {
@@ -2223,10 +2372,87 @@ pub async fn disconnect(app: AppHandle) -> Result<ConnectionState, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_xdrive_direct_rules, doh_url, normalize_awg_config_for_macos, parse_doh_answers,
-        parse_vpn_route_prefixes, pin_awg_endpoint, valid_geoip,
+        apply_xdrive_direct_rules, doh_url, local_proxy_addr_for, normalize_awg_config_for_macos,
+        parse_doh_answers, parse_vpn_route_prefixes, pin_awg_endpoint, random_high_port,
+        valid_geoip, SessionPorts,
     };
     use serde_json::json;
+
+    #[test]
+    fn random_high_port_lands_in_session_range() {
+        for _ in 0..5 {
+            let port = random_high_port();
+            assert!(
+                (20_000..60_000).contains(&port),
+                "порт {port} вне диапазона случайных портов сессии"
+            );
+        }
+    }
+
+    #[test]
+    fn session_ports_are_random_and_distinct() {
+        let mut locals = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let ports = SessionPorts::allocate();
+            let all = [
+                ports.local,
+                ports.clash,
+                ports.shim,
+                ports.xray_shim,
+                ports.xray_metrics,
+            ];
+            let unique: std::collections::HashSet<u16> = all.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                all.len(),
+                "порты одной сессии должны быть разными"
+            );
+            for port in all {
+                assert!(
+                    (20_000..60_000).contains(&port),
+                    "порт {port} вне диапазона случайных портов сессии"
+                );
+            }
+            locals.insert(ports.local);
+        }
+        assert!(
+            locals.len() > 1,
+            "локальный порт не должен быть константой между сессиями"
+        );
+    }
+
+    #[test]
+    fn proxy_config_uses_session_local_port_and_local_addr_matches() {
+        // Тот же путь, что и в connect(): выбранный порт попадает в mixed-inbound
+        // sing-box и в адрес, который показывает UI.
+        let ports = SessionPorts::allocate();
+        let profile = crate::models::Profile {
+            id: "x".into(),
+            name: "t".into(),
+            outbound: crate::models::Outbound::Socks {
+                server: "1.2.3.4".into(),
+                port: 1080,
+                username: None,
+                password: None,
+            },
+            subscription_id: None,
+        };
+        let cfg = crate::config::generate(
+            &profile,
+            crate::models::Mode::Proxy,
+            ports.local,
+            &crate::models::Routing::default(),
+            None,
+            &[],
+            false,
+            crate::models::TunStack::default(),
+        );
+        assert_eq!(cfg["inbounds"][0]["listen_port"], ports.local);
+        assert_eq!(
+            local_proxy_addr_for(ports.local),
+            format!("127.0.0.1:{}", ports.local)
+        );
+    }
 
     /// Форма TUN-конфига: sniff + hijack-dns + обход LAN, DNS-правило RU.
     fn xdrive_tun_config() -> serde_json::Value {

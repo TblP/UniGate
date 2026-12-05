@@ -9,7 +9,9 @@
 use crate::models::{AppMode, Mode, Outbound, Profile, Routing, TlsOpts, Transport, TunStack};
 use serde_json::{json, Value};
 
-/// Порт локального Clash API (статистика трафика). Phase 5.
+/// Порт локального Clash API по умолчанию (fallback). Desktop выбирает
+/// случайный порт на каждую сессию (`connection::SessionPorts`); константа
+/// осталась дефолтом для Android/тестов.
 pub const CLASH_API_PORT: u16 = 9090;
 pub const XRAY_TRAFFIC_TAG: &str = "unigate-xhttp";
 
@@ -58,6 +60,7 @@ pub fn generate(
         profile,
         mode,
         local_port,
+        CLASH_API_PORT,
         routing,
         geoip_ru,
         bootstrap_ips,
@@ -70,10 +73,12 @@ pub fn generate(
 /// Вариант [`generate`] с маршрутами уже активного стороннего VPN.
 /// Они исключаются из TUN UniGate только при явно включённой
 /// `vpn_compatibility`; default route сюда не передаётся.
+/// `clash_port` — порт Clash API текущей сессии (desktop выбирает случайный).
 pub fn generate_with_vpn_routes(
     profile: &Profile,
     mode: Mode,
     local_port: u16,
+    clash_port: u16,
     routing: &Routing,
     geoip_ru: Option<&str>,
     bootstrap_ips: &[std::net::IpAddr],
@@ -82,7 +87,7 @@ pub fn generate_with_vpn_routes(
     vpn_route_excludes: &[String],
 ) -> Value {
     match mode {
-        Mode::Proxy => generate_proxy(profile, local_port),
+        Mode::Proxy => generate_proxy(profile, local_port, clash_port),
         Mode::Tun => generate_tun(
             profile,
             routing,
@@ -91,6 +96,7 @@ pub fn generate_with_vpn_routes(
             tun_ipv6,
             stack,
             vpn_route_excludes,
+            clash_port,
         ),
     }
 }
@@ -120,8 +126,8 @@ pub fn server_domain(outbound: &Outbound) -> Option<&str> {
     }
 }
 
-fn clash_api() -> Value {
-    json!({ "clash_api": { "external_controller": format!("127.0.0.1:{CLASH_API_PORT}") } })
+fn clash_api(port: u16) -> Value {
+    json!({ "clash_api": { "external_controller": format!("127.0.0.1:{port}") } })
 }
 
 #[cfg(not(target_os = "android"))]
@@ -130,7 +136,11 @@ pub fn protect_clash_api(config: &mut Value, secret: &str) {
 }
 
 /// Proxy mode: локальный `mixed`-inbound + системный прокси (без админа).
-fn generate_proxy(profile: &Profile, local_port: u16) -> Value {
+/// `local_port` выделяется на сессию (см. `connection::SessionPorts`), чтобы
+/// неавторизованный inbound не жил на well-known порту.
+/// `clash_port` — тоже порт сессии: Clash API защищён токеном, но фиксированный
+/// 9090 всё равно выдаёт наличие UniGate любому локальному процессу.
+fn generate_proxy(profile: &Profile, local_port: u16, clash_port: u16) -> Value {
     json!({
         "log": { "level": "warn", "timestamp": true },
         "inbounds": [{
@@ -140,7 +150,7 @@ fn generate_proxy(profile: &Profile, local_port: u16) -> Value {
             "listen_port": local_port
         }],
         "outbounds": [ outbound_to_json(&profile.outbound) ],
-        "experimental": clash_api()
+        "experimental": clash_api(clash_port)
     })
 }
 
@@ -155,6 +165,7 @@ fn generate_tun(
     tun_ipv6: bool,
     stack: TunStack,
     vpn_route_excludes: &[String],
+    clash_port: u16,
 ) -> Value {
     // «Весь трафик через туннель» (B3): убираем клиентский split целиком —
     // RU-обход и правила по приложениям. Мотив: когда часть трафика уходит
@@ -429,7 +440,7 @@ fn generate_tun(
             { "type": "direct", "tag": "direct" }
         ],
         "route": route,
-        "experimental": clash_api()
+        "experimental": clash_api(clash_port)
     })
 }
 
@@ -980,6 +991,72 @@ mod tests {
     }
 
     #[test]
+    fn proxy_uses_chosen_session_ports() {
+        // Desktop выделяет оба порта на сессию: mixed-inbound и Clash API не
+        // должны оставаться на well-known 2080/9090.
+        let local_port = 23_456;
+        let clash_port = 45_678;
+        let cfg = generate_with_vpn_routes(
+            &socks_profile(),
+            Mode::Proxy,
+            local_port,
+            clash_port,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+            &[],
+        );
+        assert_eq!(cfg["inbounds"][0]["listen_port"], local_port);
+        assert_eq!(
+            cfg["experimental"]["clash_api"]["external_controller"],
+            format!("127.0.0.1:{clash_port}")
+        );
+    }
+
+    /// Полноценная проверка схемы ядром (sing-box check) на proxy-конфиге с
+    /// случайными портами сессии. Запускается вручную: требует бинарник ядра
+    /// в src-tauri/binaries (в git он не хранится).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "требует sing-box в src-tauri/binaries (fetch-singbox.ps1)"]
+    fn generated_proxy_config_passes_singbox_check() {
+        let local_port = 23_456;
+        let clash_port = 45_678;
+        let cfg = generate_with_vpn_routes(
+            &socks_profile(),
+            Mode::Proxy,
+            local_port,
+            clash_port,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+            &[],
+        );
+        let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join("sing-box-x86_64-pc-windows-msvc.exe");
+        assert!(exe.exists(), "бинарник sing-box не найден: {}", exe.display());
+        let path = std::env::temp_dir().join("unigate-proxy-session-ports.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let output = std::process::Command::new(&exe)
+            .arg("check")
+            .arg("-c")
+            .arg(&path)
+            .output()
+            .expect("запуск sing-box check");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            output.status.success(),
+            "sing-box check failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn tun_routing_ru_lan_apps_only() {
         let routing = Routing {
             bypass_lan: true,
@@ -1238,6 +1315,7 @@ mod tests {
             &socks_profile(),
             Mode::Tun,
             2080,
+            CLASH_API_PORT,
             &routing,
             None,
             &[],
