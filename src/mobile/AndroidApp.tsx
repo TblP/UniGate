@@ -79,6 +79,7 @@ const PREVIEW_SETTINGS: Settings = {
     bypassLan: true,
     vpnCompatibility: false,
     bypassRu: false,
+    strict: false,
     appMode: "off",
     onlyApps: [],
     exceptApps: [],

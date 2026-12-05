@@ -68,6 +68,16 @@ export function RoutingPanel() {
         <label className="checkbox">
           <input
             type="checkbox"
+            checked={routing.strict}
+            onChange={(e) => patch({ strict: e.target.checked })}
+          />
+          {t("routing.strict")}
+        </label>
+        <p className="hint">{t("routing.strictHint")}</p>
+
+        <label className="checkbox">
+          <input
+            type="checkbox"
             checked={routing.bypassLan}
             onChange={(e) =>
               patch(
@@ -101,6 +111,7 @@ export function RoutingPanel() {
           <input
             type="checkbox"
             checked={routing.bypassRu}
+            disabled={routing.strict}
             onChange={(e) => patch({ bypassRu: e.target.checked })}
           />
           {t("routing.ru")}
@@ -109,7 +120,8 @@ export function RoutingPanel() {
         <label>
           {t("routing.apps")}
           <select
-            value={routing.appMode}
+            value={routing.strict ? "off" : routing.appMode}
+            disabled={routing.strict}
             onChange={(e) => patch({ appMode: e.target.value as AppMode })}
           >
             {(["off", "only", "except"] as AppMode[]).map((m) => (
@@ -120,7 +132,7 @@ export function RoutingPanel() {
           </select>
         </label>
 
-        {routing.appMode !== "off" && (
+        {routing.appMode !== "off" && !routing.strict && (
           <div className="apps">
             <div className="app-add">
               <button type="button" onClick={pickApp}>

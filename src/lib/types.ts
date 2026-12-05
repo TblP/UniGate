@@ -164,6 +164,8 @@ export interface Routing {
   vpnCompatibility: boolean;
   /** RU-трафик (geoip-ru + .ru/.рф/.su) — напрямую. */
   bypassRu: boolean;
+  /** Весь трафик через туннель: без RU-обхода и per-app split (LAN остаётся нативной). */
+  strict: boolean;
   /** Режим split по приложениям. */
   appMode: AppMode;
   /** Приложения через VPN (режим Only). */

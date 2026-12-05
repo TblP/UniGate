@@ -156,16 +156,25 @@ fn generate_tun(
     stack: TunStack,
     vpn_route_excludes: &[String],
 ) -> Value {
-    #[cfg(target_os = "windows")]
-    let _ = tun_ipv6; // Windows: IPv6 в TUN не поднимаем
-    let use_ru = routing.bypass_ru && geoip_ru.is_some();
+    // «Весь трафик через туннель» (B3): убираем клиентский split целиком —
+    // RU-обход и правила по приложениям. Мотив: когда часть трафика уходит
+    // с домашнего IP, а часть — с VPN, один и тот же пользователь виден как
+    // ДВА адреса (устойчивый отпечаток). LAN это не касается: она остаётся
+    // нативной через `route_exclude_address` (иначе ломаются роутер/принтеры/RDP),
+    // и `ip_is_private → direct` для этого не нужен.
+    let strict = routing.strict;
+    let use_ru = routing.bypass_ru && geoip_ru.is_some() && !strict;
+    // RFC1918-исключения маршрутов остаются и в strict-режиме.
+    let lan_excludes = routing.bypass_lan || strict;
 
     let mut rules: Vec<Value> = vec![
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
     ];
-    // обходы (напрямую, мимо туннеля) — до правил по приложениям
-    if routing.bypass_lan {
+    // обходы (напрямую, мимо туннеля) — до правил по приложениям.
+    // В strict-режиме direct-правила нет, но LAN по-прежнему исключена из
+    // маршрутов TUN (см. `lan_excludes`).
+    if routing.bypass_lan && !strict {
         rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
     }
     if use_ru {
@@ -177,7 +186,9 @@ fn generate_tun(
     // выбранные direct-приложения получают локальный DNS отдельным правилом.
     // Иначе direct-трафик зависел бы от DoH через VPN и мог получать ответы для
     // другого региона либо вообще терять резолв при проблемах туннеля.
-    let (final_out, dns_final, app_dns_rules) = match routing.app_mode {
+    // В strict-режиме per-app split отключён полностью (режим Off).
+    let app_mode = if strict { AppMode::Off } else { routing.app_mode };
+    let (final_out, dns_final, app_dns_rules) = match app_mode {
         AppMode::Only if !routing.only_apps.is_empty() => {
             rules.extend(per_app_rules(&routing.only_apps, "proxy"));
             (
@@ -262,6 +273,17 @@ fn generate_tun(
         }
     }
 
+    // IPv6-утечка (B2): после ВСЕХ правил (sniff/hijack-dns, anti-loop шимов,
+    // LAN, RU, per-app) весь оставшийся IPv6 отклоняем. Правило ОБЯЗАНО быть
+    // последним: IPv6-трафик awg/xray-шимов (их endpoint'ы), LAN-IPv6 и
+    // per-app direct должны матчиться раньше — иначе сломается собственный
+    // транспорт ядра. Дальше reject: соединение закрывается вместо того, чтобы
+    // утечь мимо туннеля через физический интерфейс.
+    #[cfg(any(target_os = "windows", target_os = "android"))]
+    if tun_ipv6 {
+        rules.push(json!({ "ip_cidr": ["::/0"], "action": "reject" }));
+    }
+
     let mut route = json!({
         "auto_detect_interface": true,
         "default_domain_resolver": { "server": domain_resolver },
@@ -320,9 +342,8 @@ fn generate_tun(
     //   заставляет приложения выбирать IPv6, а direct-обход (bypass_ru) не может
     //   его никуда доставить → мгновенный разрыв (ERR_CONNECTION_CLOSED на
     //   ya.ru при включённом RU-обходе). Утечь IPv6 тут и так не может.
-    #[cfg(target_os = "windows")]
-    let tun_address = json!(["198.18.0.1/30"]);
-    #[cfg(not(target_os = "windows"))]
+    // Та же схема на Windows (B2): IPv6 в TUN поднимаем только при живом
+    // IPv6-маршруте у системы, иначе поведение прежнее (IPv4-only).
     let tun_address = if tun_ipv6 {
         json!(["198.18.0.1/30", "fdfe:dcba:9876::1/126"])
     } else {
@@ -357,7 +378,7 @@ fn generate_tun(
             format!("{ip}/{prefix}")
         })
         .collect();
-    if routing.bypass_lan {
+    if lan_excludes {
         // Исключаем RFC1918 из маршрутов TUN на уровне ОС, а не только выбираем
         // direct-outbound после захвата. Так более специфичные маршруты других
         // VPN (OpenVPN/TAP/Wintun) остаются нативными и не переоткрываются
@@ -964,6 +985,7 @@ mod tests {
             bypass_lan: true,
             vpn_compatibility: true,
             bypass_ru: true,
+            strict: false,
             app_mode: AppMode::Only,
             only_apps: vec!["telegram.exe".into()],
             except_apps: vec![],
@@ -1007,6 +1029,7 @@ mod tests {
             bypass_lan: false,
             vpn_compatibility: false,
             bypass_ru: false,
+            strict: false,
             app_mode: AppMode::Except,
             only_apps: vec![],
             except_apps: vec!["horizon-client.exe".into()],
@@ -1053,6 +1076,66 @@ mod tests {
         assert_eq!(cfg["inbounds"][0]["strict_route"], true);
     }
 
+    /// B3: «весь трафик через туннель» убирает клиентский split целиком
+    /// (RU-обход и per-app), но LAN остаётся нативной на уровне маршрутов ОС.
+    #[test]
+    fn tun_strict_drops_ru_and_app_split_but_keeps_lan_native() {
+        let routing = Routing {
+            bypass_lan: true,
+            vpn_compatibility: false,
+            bypass_ru: true,
+            strict: true,
+            app_mode: AppMode::Only,
+            only_apps: vec!["telegram.exe".into()],
+            except_apps: vec![],
+        };
+        let cfg = generate(
+            &socks_profile(),
+            Mode::Tun,
+            2080,
+            &routing,
+            Some("C:/x/geoip-ru.srs"),
+            &[],
+            false,
+            TunStack::Gvisor,
+        );
+        let s = serde_json::to_string(&cfg).unwrap();
+        assert!(cfg["route"].get("rule_set").is_none(), "strict: без geoip-ru rule_set");
+        assert!(!s.contains("geoip-ru"));
+        assert!(!s.contains("domain_suffix"));
+        assert!(!s.contains("process_name"));
+        assert!(!s.contains("telegram.exe"));
+        assert!(!s.contains("ip_is_private"));
+        assert_eq!(cfg["route"]["final"], "proxy");
+        assert_eq!(cfg["dns"]["final"], "remote");
+        assert!(cfg["dns"].get("rules").is_none(), "strict: без DNS-правил split");
+        // LAN не входит в отпечаток и обязана остаться нативной.
+        let excludes = cfg["inbounds"][0]["route_exclude_address"]
+            .as_array()
+            .unwrap();
+        for prefix in ["10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"] {
+            assert!(excludes.iter().any(|value| value == prefix), "нет {prefix}");
+        }
+        // Правило `ip_is_private → direct` не эмитится, но strict_route прежний.
+        assert_eq!(cfg["inbounds"][0]["strict_route"], true);
+
+        // strict сам по себе (без bypass_lan) тоже сохраняет LAN нативной:
+        // иначе пропадут роутер/принтеры/RDP у пользователя, который включил
+        // только «весь трафик через туннель».
+        let routing = Routing {
+            strict: true,
+            bypass_ru: true,
+            app_mode: AppMode::Except,
+            except_apps: vec!["game.exe".into()],
+            ..Routing::default()
+        };
+        let cfg = generate(&socks_profile(), Mode::Tun, 2080, &routing, Some("C:/x/geoip-ru.srs"), &[], false, TunStack::Gvisor);
+        let excludes = cfg["inbounds"][0]["route_exclude_address"].as_array().unwrap();
+        assert!(excludes.iter().any(|value| value == "192.168.0.0/16"));
+        assert!(excludes.iter().any(|value| value == "10.0.0.0/8"));
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("game.exe"));
+    }
+
     #[test]
     fn tun_excludes_proxy_server_ip_without_lan_bypass() {
         // UDP-транспорт прокси (MASQUE/H3, WireGuard, Xray) не должен
@@ -1078,6 +1161,49 @@ mod tests {
         assert!(excludes.iter().any(|value| value == "2001:db8::1/128"));
         // RFC1918 добавляются только при bypass_lan.
         assert!(!excludes.iter().any(|value| value == "10.0.0.0/8"));
+    }
+
+    /// B2: при живом IPv6-маршруте TUN получает IPv6-адрес, а последним
+    /// route-правилом идёт `::/0 → reject`. Именно последним: anti-loop шимов,
+    /// LAN и per-app direct матчатся раньше.
+    #[cfg(any(target_os = "windows", target_os = "android"))]
+    #[test]
+    fn tun_ipv6_is_captured_and_leftover_ipv6_rejected_last() {
+        let cfg = generate(&socks_profile(), Mode::Tun, 2080, &Routing::default(), None, &[], true, TunStack::Gvisor);
+        let addrs = cfg["inbounds"][0]["address"].as_array().unwrap();
+        assert!(addrs.iter().any(|v| v == "198.18.0.1/30"));
+        assert!(addrs.iter().any(|v| v == "fdfe:dcba:9876::1/126"), "IPv6-адрес TUN");
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let last = rules.last().unwrap();
+        assert_eq!(last["action"], "reject");
+        assert_eq!(last["ip_cidr"][0], "::/0");
+        assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
+        // Reject ровно один — и он последний даже при включённых обходах.
+        let routing = Routing {
+            bypass_lan: true,
+            bypass_ru: true,
+            app_mode: AppMode::Except,
+            except_apps: vec!["game.exe".into()],
+            ..Routing::default()
+        };
+        let cfg = generate(&socks_profile(), Mode::Tun, 2080, &routing, Some("C:/x/geoip-ru.srs"), &[], true, TunStack::Gvisor);
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.last().unwrap()["ip_cidr"][0], "::/0");
+        assert_eq!(rules.last().unwrap()["action"], "reject");
+        let rejects = rules.iter().filter(|r| r["action"] == "reject").count();
+        assert_eq!(rejects, 1, "единственное reject-правило должно быть последним");
+        // Первые правила — sniff/hijack-dns, дальше обходы: reject их не обгоняет.
+        assert_eq!(rules[0]["action"], "sniff");
+        assert_eq!(rules[1]["action"], "hijack-dns");
+
+        // IPv4-only сеть: IPv6 не перехватываем и reject не нужен.
+        let cfg = generate(&socks_profile(), Mode::Tun, 2080, &Routing::default(), None, &[], false, TunStack::Gvisor);
+        assert_eq!(cfg["inbounds"][0]["address"].as_array().unwrap().len(), 1);
+        assert!(cfg["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["action"] != "reject"));
     }
 
     #[test]

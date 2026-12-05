@@ -259,9 +259,16 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     // Android performs per-app split at VpnService.Builder level using package
     // identifiers. Disable desktop process_name rules in the sing-box config.
     let mut routing = app_settings.routing.clone();
-    let app_mode = routing.app_mode;
+    // «Весь трафик через туннель» (B3): per-app split выключается целиком —
+    // и в конфиге sing-box, и в VpnService.Builder (иначе пакеты всё равно
+    // делятся на уровне ОС).
+    let app_mode = if routing.strict {
+        AppMode::Off
+    } else {
+        routing.app_mode
+    };
     routing.app_mode = AppMode::Off;
-    let geoip_path = if routing.bypass_ru {
+    let geoip_path = if routing.bypass_ru && !routing.strict {
         match app
             .state::<VpnPlugin<tauri::Wry>>()
             .0
@@ -306,7 +313,12 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
         &routing,
         geoip_path.as_deref(),
         &[],
-        false,
+        // Android: LTE/Wi-Fi практически всегда дают IPv6, поэтому всегда
+        // захватываем его в TUN (+ последнее правило ::/0 → reject в
+        // generate_tun). Иначе IPv6-трафик приложений уходил бы мимо VPN.
+        // Kotlin добавляет VpnService-маршрут ::/0, когда libbox отдаёт inet6
+        // адрес (UniGateVpnService.openTun) — правок там не нужно.
+        true,
         TunStack::Gvisor,
     );
     if xray_config.is_some() {

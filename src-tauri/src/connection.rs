@@ -901,6 +901,32 @@ fn has_ipv6_route() -> bool {
         .unwrap_or(false)
 }
 
+/// Windows: то же самое через `route print -6`. Локализованы только заголовки
+/// таблицы, сами Destination/Gateway — нет, поэтому ищем токен `::/0` и
+/// проверяем, что за ним есть gateway (иначе это «обрубок» строки).
+/// `Get-NetRoute` не берём: powershell.exe поднимается сотни миллисекунд и
+/// может быть ограничен политикой ExecutionPolicy (вызов идёт до старта ядра,
+/// на пути подключения). `route.exe` — нативный и мгновенный.
+#[cfg(target_os = "windows")]
+fn has_ipv6_route() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(output) = std::process::Command::new("route")
+        .args(["print", "-6"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        tokens
+            .iter()
+            .position(|token| *token == "::/0")
+            .is_some_and(|at| at + 1 < tokens.len())
+    })
+}
+
 /// Разбирает ответ Cloudflare/Google DoH JSON (`application/dns-json`).
 /// Берём только `Answer[]` с типом A/AAAA; адреса дедуплицируются, IPv4
 /// идут первыми (DNS-стратегия ядра — `ipv4_only`). Невалидный JSON/поля
@@ -1372,10 +1398,12 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     // Перехватывать ли IPv6 в TUN: только если у системы реально есть
     // IPv6-маршрут. На IPv4-only сети фейковый IPv6 через tun ломает
     // direct-обход (bypass_ru): приложения выбирают IPv6, а доставить его
-    // некуда → мгновенный разрыв. Windows не трогаем (флаг игнорируется).
-    #[cfg(target_os = "macos")]
+    // некуда → мгновенный разрыв. Windows теперь тоже перехватывает IPv6
+    // (B2: иначе IPv6 утекает мимо туннеля), но по тому же консервативному
+    // правилу — только при живом default route ::/0, иначе всё как раньше.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let tun_ipv6 = mode == Mode::Tun && has_ipv6_route();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let tun_ipv6 = false;
 
     // Профиль для генератора: AmneziaWG через шим для sing-box — обычный
