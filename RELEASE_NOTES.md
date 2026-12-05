@@ -1,57 +1,53 @@
-# UniGate 1.2.8 — XDRIVE и отзывчивая плитка Android
+# UniGate 1.2.9 — усиление маскировки и приватности
 
-## Что нового
+Релиз без новых протоколов: закрыты слабые места, по которым ТСПУ/DPI цепляется к трафику и по которым приложение «сдаёт» VPN. Всё — по итогам аудита против модели конца 2026.
 
-### XDRIVE — новый транспорт
+## Что изменилось
 
-- Поддержка **XDRIVE** — транспорта Xray-core поверх Google Drive. Трафик уходит на адреса Google, а не на «сожжённый» IP выходного сервера, поэтому обход IP-бана ТСПУ больше не зависит от блокировки конкретного VPS. Работает на **Windows, macOS и Android**.
-- В режиме TUN сохраняются split-tunneling (LAN / RU / по приложениям) и статистика Clash API: XDRIVE поднимается как локальный SOCKS-шим, а маршрутизацией и статистикой по-прежнему управляет sing-box.
-- Профиль создаётся **только импортом** (ручной формы нет): share-ссылкой `xdrive://…` или полным Xray JSON. Экспорт — та же ссылка `xdrive://` и полный JSON; в диалоге «Поделиться» показывается предупреждение, что ссылка/JSON содержат OAuth-секреты.
-- Анти-петля: на Windows/macOS трафик процесса Xray уводится мимо туннеля; на Android сокеты транспорта защищены через `VpnService.protect`, а его DNS-запросы обходятся по имени хоста.
-- Первое соединение после холодного старта может не установиться (рукопожатие) — достаточно повторить.
+### Маскировка TLS / протокола
+- **uTLS-отпечаток браузера по умолчанию.** Все TLS-протоколы (VLESS/Trojan/VMess/TUIC), Hysteria2 и XHTTP теперь по умолчанию используют `fingerprint: chrome` — больше нет характерного отпечатка Go-TLS (JA3/JA4-палево), даже если в ссылке отпечаток не указан.
+- **XHTTP — рандомный паддинг по умолчанию** (`xPaddingBytes`), чтобы размеры пакетов не выдавали туннель.
+- **Валидация Reality SNI.** Профиль Reality без домена маскировки или с IP в SNI теперь отклоняется при импорте/подключении. Self-steal (свой домен, отдающий реальный сайт на том же сервере) — разрешён.
 
-### Android: отзывчивость плитки и виджета
+### DNS без утечек
+- **Домен VPN-сервера резолвится через DoH**, а не системным резолвером — раньше при каждом подключении имя сервера уходило в plaintext к провайдеру.
+- **Теперь и на Windows**: предварительный DoH-резолв выполняется для всех TUN-протоколов, а не только для AWG/XHTTP. Схема маршрутизации и совместимость с другим VPN (OpenVPN) не тронуты.
+- **Локальный резолвер (RU/обход) — через DoH**, плюс выбор резолвера из пула на сессию (нет одинаковой у всех пары `8.8.8.8 + 77.88.8.8`).
 
-- Переключение через плитку быстрых настроек / виджет больше не подтормаживает: локализованный контекст кэшируется (AssetManager не пересоздаётся на каждый текст), на горячем пути настройки пишутся через `apply()` вместо синхронного `commit()`, а обновление виджетов вынесено с главного потока.
+### Гигиена секретов и локальных портов
+- **Метрики Xray — на случайном порту** (больше нет открытого фиксированного `:9090`).
+- **Секретные файлы — только для владельца (`0600`)** на macOS/Linux; `running-config.json` живёт лишь пока подключено; ключ AmneziaWG (`awg-shim.conf`) удаляется сразу после запуска движка.
+- **Валидация профилей при сохранении** (создание/правка/подписки). В подписке один битый сервер больше не валит всю подписку — он пропускается и попадает в счётчик пропущенных.
 
-### Укрепление безопасности (по ревью)
+## Проверено
+- `cargo test --lib` — 72 теста, 0 падений; `tsc` — 0 ошибок.
+- Сгенерированные конфиги проходят `sing-box check` (в т.ч. новый Windows-TUN с hosts-бутстрапом) и `xray run -test`.
 
-- Импорт XDRIVE отсекает некорректный VLESS Encryption (`mlkem…`), который раньше ронял Xray паникой, и требует ровно 3 секрета google-drive.
-- На Android выставлено `allowBackup="false"` — OAuth refresh-token больше не попадают в облачный бэкап и перенос на новое устройство.
-- Конфиг Xray с секретами удаляется при отключении и выходе.
-- `"Google Drive"` нормализуется в `"google-drive"` (Xray объявил старое значение deprecated).
-
-### Проверено
-
-- Windows: proxy и TUN вживую.
-- Android: XDRIVE на реальном устройстве (выход через чистый IP, RU-обход, split по приложениям), плитка/виджет без лага.
-- macOS: сборка проходит; XDRIVE на macOS пока не проверялся на устройстве (функция opt-in, остальные режимы macOS не затронуты).
+## Не затронуто
+Совместимость с другим VPN (OpenVPN), маршрутизация/сплит (LAN/RU/по приложениям), режимы proxy/TUN и все существующие протоколы работают как раньше.
 
 ---
 
 ## English
 
-### XDRIVE — new transport
+### TLS / protocol masquerade
+- **Browser uTLS fingerprint by default.** All TLS protocols (VLESS/Trojan/VMess/TUIC), Hysteria2 and XHTTP now default to `fingerprint: chrome` — no more Go-TLS (JA3/JA4) tell, even when a link omits the fingerprint.
+- **Random XHTTP padding by default** (`xPaddingBytes`) so packet sizes don't give away the tunnel.
+- **Reality SNI validation.** A Reality profile without a masquerade domain, or with an IP as SNI, is rejected on import/connect. Self-steal (own domain serving a real site on the same server) is allowed.
 
-- Adds **XDRIVE**, an Xray-core transport over Google Drive. Traffic goes to Google's addresses rather than the burned exit-server IP, so bypassing TSPU IP bans no longer depends on a single VPS address. Works on **Windows, macOS and Android**.
-- In TUN mode split-tunneling (LAN / RU / per-app) and Clash API stats are preserved: XDRIVE runs as a local SOCKS shim while sing-box keeps routing and statistics.
-- The profile is created by **import only** (no manual form): an `xdrive://…` share link or a full Xray JSON. Export produces the same `xdrive://` link and full JSON; the Share dialog warns that the link/JSON contains OAuth secrets.
-- Anti-loop: on Windows/macOS the Xray process traffic is routed outside the tunnel; on Android the transport's sockets are protected via `VpnService.protect` and its DNS queries are bypassed by host name.
-- The first connection after a cold start may fail (handshake) — just retry.
+### DNS without leaks
+- **The VPN server domain is resolved via DoH**, not the system resolver — previously the server name leaked in plaintext to the ISP on every connect.
+- **Now on Windows too**: the DoH pre-resolve runs for all TUN protocols, not only AWG/XHTTP. Routing and other-VPN (OpenVPN) compatibility are unchanged.
+- **Local resolver (RU/bypass) uses DoH**, plus a per-session resolver picked from a pool (no identical `8.8.8.8 + 77.88.8.8` pair for everyone).
 
-### Android: tile & widget responsiveness
-
-- Toggling via the Quick Settings tile / widget no longer lags: the localized context is cached (AssetManager is not recreated per string), preferences use `apply()` instead of a synchronous `commit()` on the hot path, and widget updates run off the main thread.
-
-### Security hardening (from review)
-
-- XDRIVE import rejects malformed VLESS Encryption (`mlkem…`) that previously crashed Xray with a panic, and requires exactly 3 google-drive secrets.
-- Android sets `allowBackup="false"` — OAuth refresh tokens are no longer eligible for cloud backup or device-to-device transfer.
-- The Xray config with secrets is removed on disconnect and exit.
-- `"Google Drive"` is normalized to `"google-drive"` (Xray marked the former deprecated).
+### Secret & local-port hygiene
+- **Xray metrics on a random port** (no fixed open `:9090`).
+- **Secret files are owner-only (`0600`)** on macOS/Linux; `running-config.json` exists only while connected; the AmneziaWG key (`awg-shim.conf`) is deleted right after the engine starts.
+- **Profile validation on save** (create/edit/subscriptions). One broken server in a subscription no longer fails the whole subscription — it is skipped and counted.
 
 ### Verified
+- `cargo test --lib` — 72 tests, 0 failures; `tsc` — 0 errors.
+- Generated configs pass `sing-box check` (incl. the new Windows-TUN hosts-bootstrap) and `xray run -test`.
 
-- Windows: proxy and TUN live.
-- Android: XDRIVE on a real device (egress via a clean IP, RU bypass, per-app split), tile/widget without lag.
-- macOS: builds; XDRIVE on macOS is not device-tested yet (opt-in feature, other macOS modes unaffected).
+### Unchanged
+Other-VPN (OpenVPN) compatibility, routing/split (LAN/RU/per-app), proxy/TUN modes and all existing protocols behave as before.
