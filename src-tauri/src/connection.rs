@@ -202,6 +202,10 @@ pub fn cleanup(app: &AppHandle) {
     if let Ok(sent) = storage::path(app, TUN_SENTINEL) {
         let _ = std::fs::remove_file(sent);
     }
+    // Конфиг Xray (XDRIVE) содержит Google-секреты — убираем при выходе.
+    if let Ok(path) = storage::path(app, XRAY_TUN_CONF) {
+        let _ = std::fs::remove_file(path);
+    }
     let _ = sysproxy::disable();
 }
 
@@ -1990,6 +1994,11 @@ pub async fn disconnect(app: AppHandle) -> Result<ConnectionState, String> {
     }
     if let Err(e) = sysproxy::disable() {
         eprintln!("не удалось снять системный прокси: {e}");
+    }
+
+    // Конфиг Xray (XDRIVE) с Google-секретами после остановки ядра не нужен.
+    if let Ok(path) = storage::path(&app, XRAY_TUN_CONF) {
+        let _ = std::fs::remove_file(path);
     }
 
     if stop_errors.is_empty() {

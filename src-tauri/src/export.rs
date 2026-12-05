@@ -560,7 +560,7 @@ mod tests {
     #[test]
     fn xdrive_share_roundtrip() {
         let o = Outbound::Xdrive{service:"google-drive".into(),remote_folder:"F1".into(),
-            secrets:vec!["cid".into(),"csec".into(),"rt".into()],uuid:"U1".into(),encryption:"ENC1".into()};
+            secrets:vec!["cid".into(),"csec".into(),"rt".into()],uuid:"U1".into(),encryption:"mlkem768x25519plus.native.0rtt.uUWqToWX_-DkXcgJtdmcmPwIr_BzVGQJPtASZ92Ku1I".into()};
         let link = to_share("FR Drive", &o);
         assert!(link.starts_with("xdrive://"));
         let (name, back) = crate::import::parse(&link).unwrap();
@@ -579,7 +579,7 @@ mod tests {
             remote_folder: "Папка 1".into(),
             secrets: vec!["cid".into(), "csec".into(), "rt".into()],
             uuid: "U1".into(),
-            encryption: "ENC1".into(),
+            encryption: "mlkem768x25519plus.native.0rtt.uUWqToWX_-DkXcgJtdmcmPwIr_BzVGQJPtASZ92Ku1I".into(),
         };
         roundtrip("FR Drive 🚀", outbound);
     }

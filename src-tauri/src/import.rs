@@ -303,6 +303,38 @@ fn parse_xdrive(rest: &str) -> Result<(String, Outbound), String> {
     Ok((name, outbound))
 }
 
+/// Проверяет формат VLESS Encryption `mlkem768x25519plus.<mode>.<rtt>.<tail>` —
+/// ровно то, что разбирает Xray (infra/conf/vless.go). Битый payload роняет Xray
+/// паникой `slice bounds out of range`, а профиль import-only — починить его
+/// потом негде. Отсеиваем такие входы до запуска ядра.
+fn valid_mlkem_encryption(enc: &str) -> bool {
+    let parts: Vec<&str> = enc.split('.').collect();
+    if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
+        return false;
+    }
+    if !matches!(parts[1], "native" | "xorpub" | "random") {
+        return false;
+    }
+    if !matches!(parts[2], "0rtt" | "1rtt") {
+        return false;
+    }
+    let mut padding = 0usize;
+    for seg in &parts[3..] {
+        if seg.len() < 20 {
+            padding += seg.len() + 1;
+        } else if !matches!(
+            general_purpose::URL_SAFE_NO_PAD.decode(seg.as_bytes()),
+            Ok(b) if b.len() == 32 || b.len() == 1184
+        ) {
+            return false;
+        }
+    }
+    // Xray срезает префикс "mlkem768x25519plus.<mode>.<rtt>." (27 + len(rtt)),
+    // затем при padding>0 берёт [padding:]; длиннее хвоста — паника.
+    let prefix = 27 + parts[2].len();
+    enc.len() >= prefix && padding <= enc.len() - prefix
+}
+
 /// Собирает и валидирует XDRIVE-профиль — общий путь для ссылки и Xray JSON.
 fn xdrive_outbound(
     service: String,
@@ -326,6 +358,9 @@ fn xdrive_outbound(
     if service != "google-drive" && service != "Google Drive" {
         return Err("XDRIVE: поддерживается только сервис google-drive".into());
     }
+    // Канонизируем "Google Drive" → "google-drive": Xray 26.11.9 объявил
+    // "Google Drive" deprecated и предупреждает при старте.
+    let service = "google-drive".to_string();
     if remote_folder.is_empty() {
         return Err("XDRIVE: не указана папка в хранилище (remoteFolder)".into());
     }
@@ -336,19 +371,22 @@ fn xdrive_outbound(
     // RefreshToken (xray-core: transport_method.go и drive.go — `len != 3` →
     // ошибка при core.New). Иначе профиль импортировался бы, но падал при каждом
     // подключении, а починить его негде (import-only). Отсеиваем сразу.
-    if secrets.len() != 3 || secrets.iter().any(String::is_empty) {
+    if secrets.len() != 3 || secrets.iter().any(|s| s.trim().is_empty()) {
         return Err(
             "XDRIVE: google-drive требует ровно 3 secrets (ClientID, ClientSecret, RefreshToken)"
                 .into(),
         );
     }
     // Xray 26.11.9 не стартует XDRIVE без VLESS Encryption — отсеиваем до запуска ядра.
-    // Сам mlkem-payload не проверяем: это забота Xray.
     let encryption = encryption.trim();
     if encryption.is_empty() || encryption.eq_ignore_ascii_case("none") {
         return Err(
             "XDRIVE требует VLESS Encryption (mlkem…) — возьмите ссылку/конфиг с encryption".into(),
         );
+    }
+    // Битый mlkem-payload роняет Xray паникой (slice bounds), а профиль import-only.
+    if !valid_mlkem_encryption(encryption) {
+        return Err("XDRIVE: некорректный encryption (mlkem…) — проверьте ссылку/конфиг".into());
     }
     Ok(Outbound::Xdrive {
         service,
@@ -995,6 +1033,9 @@ fn parse_mbps(s: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// Реальный VLESS Encryption (43-симв. base64url-сегмент → 32 байта), валиден для Xray.
+    const VALID_ENC: &str = "mlkem768x25519plus.native.0rtt.uUWqToWX_-DkXcgJtdmcmPwIr_BzVGQJPtASZ92Ku1I";
+
     #[test]
     fn ss_sip002() {
         let creds = general_purpose::STANDARD_NO_PAD.encode("aes-256-gcm:pass");
@@ -1205,12 +1246,12 @@ mod tests {
     fn xdrive_link_roundtrip() {
         let link = "xdrive://".to_string() + &general_purpose::URL_SAFE_NO_PAD.encode(
             serde_json::json!({"v":1,"ps":"FR Drive","service":"google-drive","folder":"F1",
-                "secrets":["cid","csec","rt"],"id":"U1","enc":"ENC1"}).to_string());
+                "secrets":["cid","csec","rt"],"id":"U1","enc": VALID_ENC}).to_string());
         let (name, o) = parse(&link).unwrap();
         assert_eq!(name, "FR Drive");
         match o { Outbound::Xdrive{service,remote_folder,secrets,uuid,encryption} => {
             assert_eq!(service,"google-drive"); assert_eq!(remote_folder,"F1");
-            assert_eq!(secrets, vec!["cid","csec","rt"]); assert_eq!(uuid,"U1"); assert_eq!(encryption,"ENC1");
+            assert_eq!(secrets, vec!["cid","csec","rt"]); assert_eq!(uuid,"U1"); assert_eq!(encryption, VALID_ENC);
         } _ => panic!("expected Xdrive") }
     }
 
@@ -1219,7 +1260,7 @@ mod tests {
         // Xray client config: outbounds[0].protocol=vless, settings flat {id,encryption},
         // streamSettings.network=xdrive, xdriveSettings{service,remoteFolder,secrets}
         let json = serde_json::json!({"outbounds":[{"protocol":"vless",
-            "settings":{"address":"127.0.0.1","port":443,"id":"U1","encryption":"ENC1"},
+            "settings":{"address":"127.0.0.1","port":443,"id":"U1","encryption": VALID_ENC},
             "streamSettings":{"network":"xdrive","xdriveSettings":{"service":"google-drive","remoteFolder":"F1","secrets":["cid","csec","rt"]}}}]}).to_string();
         let (_name, o) = parse(&json).unwrap();
         assert!(matches!(o, Outbound::Xdrive{..}));
@@ -1256,6 +1297,41 @@ mod tests {
     }
 
     #[test]
+    fn xdrive_rejects_malformed_encryption() {
+        // Xray паникует (slice bounds out of range) на битом mlkem-payload —
+        // профиль import-only, поэтому отсеиваем на импорте, а не в ядре.
+        for enc in [
+            "mlkem768x25519plus.native.0rtt.AAAA", // короткий хвост → padding > tail
+            "mlkem768x25519plus.native.0rtt",      // нет tail-сегмента
+            "mlkem768x25519plus.bad.0rtt.AAAA",    // неизвестный mode
+            "mlkem768x25519plus.native.9rtt.AAAA", // неизвестный rtt
+            "ENC1",                                // не mlkem вовсе
+        ] {
+            assert!(
+                parse(&xdrive_json(enc)).is_err(),
+                "enc={enc:?} должен быть отвергнут"
+            );
+        }
+        // Валидный mlkem проходит (и через ссылку, и через JSON).
+        assert!(parse(&xdrive_json(VALID_ENC)).is_ok());
+        assert!(parse(&xdrive_link(serde_json::json!({"v":1,"ps":"x",
+            "service":"google-drive","folder":"F1","secrets":["a","b","c"],
+            "id":"U1","enc":VALID_ENC}))).is_ok());
+    }
+
+    #[test]
+    fn xdrive_normalizes_google_drive_service() {
+        // Xray 26.11.9: "Google Drive" deprecated → храним канонический "google-drive".
+        let (_, o) = parse(&xdrive_link(serde_json::json!({"v":1,"ps":"x",
+            "service":"Google Drive","folder":"F1","secrets":["a","b","c"],
+            "id":"U1","enc":VALID_ENC}))).unwrap();
+        match o {
+            Outbound::Xdrive { service, .. } => assert_eq!(service, "google-drive"),
+            _ => panic!("ожидался Xdrive"),
+        }
+    }
+
+    #[test]
     fn xdrive_non_vless_rejected() {
         for (proto, settings) in [
             ("vmess", serde_json::json!({"vnext":[{"address":"ex.com","port":443,
@@ -1279,13 +1355,13 @@ mod tests {
         // при подключении, а починить его негде (import-only).
         for svc in ["s3", "template", "local", "dropbox"] {
             let err = parse(&xdrive_link(serde_json::json!({"v":1,"ps":"x",
-                "service":svc,"folder":"F1","secrets":["a","b","c"],"id":"U1","enc":"ENC1"})))
+                "service":svc,"folder":"F1","secrets":["a","b","c"],"id":"U1","enc": VALID_ENC})))
                 .unwrap_err();
             assert!(err.contains("google-drive"), "service={svc}: {err}");
         }
         // «Google Drive» (ровно как принимает Xray storage.go) — допустим.
         assert!(parse(&xdrive_link(serde_json::json!({"v":1,
-            "service":"Google Drive","folder":"F1","secrets":["a","b","c"],"id":"U1","enc":"ENC1"})))
+            "service":"Google Drive","folder":"F1","secrets":["a","b","c"],"id":"U1","enc": VALID_ENC})))
             .is_ok());
     }
 
@@ -1293,14 +1369,14 @@ mod tests {
     fn xdrive_trims_structural_fields() {
         // Пробелы в дескрипторе не должны давать навсегда сломанный профиль.
         let (_, o) = parse(&xdrive_link(serde_json::json!({"v":1,
-            "service":" google-drive ","folder":" F1 ","secrets":["a","b","c"],"id":" U1 ","enc":" ENC1 "})))
+            "service":" google-drive ","folder":" F1 ","secrets":["a","b","c"],"id":" U1 ","enc": format!(" {} ", VALID_ENC)})))
             .unwrap();
         match o {
             Outbound::Xdrive { service, remote_folder, uuid, encryption, .. } => {
                 assert_eq!(service, "google-drive");
                 assert_eq!(remote_folder, "F1");
                 assert_eq!(uuid, "U1");
-                assert_eq!(encryption, "ENC1");
+                assert_eq!(encryption, VALID_ENC);
             }
             _ => panic!("ожидался Xdrive"),
         }
@@ -1310,7 +1386,7 @@ mod tests {
     fn xdrive_link_defaults_and_guards() {
         // ps не задан → имя по умолчанию; остальные поля обязательны.
         let (name, _) = parse(&xdrive_link(serde_json::json!({"v":1,
-            "service":"google-drive","folder":"F1","secrets":["a","b","c"],"id":"U1","enc":"ENC1"})))
+            "service":"google-drive","folder":"F1","secrets":["a","b","c"],"id":"U1","enc": VALID_ENC})))
             .unwrap();
         assert_eq!(name, "XDRIVE");
 
@@ -1323,7 +1399,7 @@ mod tests {
             serde_json::json!(["a", "b", ""]),
         ] {
             assert!(parse(&xdrive_link(serde_json::json!({"v":1,
-                "service":"google-drive","folder":"F1","secrets":secrets,"id":"U1","enc":"ENC1"})))
+                "service":"google-drive","folder":"F1","secrets":secrets,"id":"U1","enc": VALID_ENC})))
                 .is_err());
         }
     }
