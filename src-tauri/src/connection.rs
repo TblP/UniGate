@@ -953,13 +953,20 @@ fn doh_order() -> [&'static str; 3] {
     [DOH[start], DOH[(start + 1) % DOH.len()], DOH[(start + 2) % DOH.len()]]
 }
 
+/// URL DoH-запроса (JSON API). Домен сервера — недоверенный ввод (импорт
+/// ссылки/подписки), поэтому в query он попадает только percent-encoded.
+fn doh_url(resolver: &str, host: &str, record_type: &str) -> String {
+    let encoded_host: String = url::form_urlencoded::byte_serialize(host.as_bytes()).collect();
+    format!("https://{resolver}/dns-query?name={encoded_host}&type={record_type}")
+}
+
 async fn doh_query(
     client: &reqwest::Client,
     resolver: &str,
     host: &str,
     record_type: &str,
 ) -> Vec<std::net::IpAddr> {
-    let url = format!("https://{resolver}/dns-query?name={host}&type={record_type}");
+    let url = doh_url(resolver, host, record_type);
     let Ok(response) = client
         .get(url)
         .header("Accept", "application/dns-json")
@@ -1322,21 +1329,11 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     };
     #[cfg(not(target_os = "windows"))]
     let vpn_route_excludes: Vec<String> = Vec::new();
-    // macOS/прочие + TUN: предрезолв домена сервера для DNS-бутстрапа.
-    // Windows + AWG shim + TUN: тот же IP нужен для исключения endpoint из
-    // маршрута TUN, иначе UDP шима может зациклиться при доменном Endpoint.
-    #[cfg(not(target_os = "windows"))]
+    // TUN: предрезолв домена сервера через DoH (не plaintext). Нужен и для DNS-
+    // бутстрапа (hosts→default_domain_resolver), и для исключения endpoint
+    // AWG/XHTTP из маршрутов TUN. Windows раньше резолвил только AWG/XHTTP/naive —
+    // для остальных домен шёл plaintext к системному резолверу (утечка для ISP).
     let bootstrap_ips = if mode == Mode::Tun {
-        resolve_server_ips(&profile.outbound).await
-    } else {
-        Vec::new()
-    };
-    #[cfg(target_os = "windows")]
-    let bootstrap_ips = if mode == Mode::Tun
-        && (awg_shim
-            || (xray_tun && !xdrive)
-            || matches!(profile.outbound, Outbound::Naive { .. }))
-    {
         resolve_server_ips(&profile.outbound).await
     } else {
         Vec::new()
@@ -2198,7 +2195,7 @@ pub async fn disconnect(app: AppHandle) -> Result<ConnectionState, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_xdrive_direct_rules, normalize_awg_config_for_macos, parse_doh_answers,
+        apply_xdrive_direct_rules, doh_url, normalize_awg_config_for_macos, parse_doh_answers,
         parse_vpn_route_prefixes, pin_awg_endpoint, valid_geoip,
     };
     use serde_json::json;
@@ -2412,5 +2409,23 @@ mod tests {
         assert!(parse_doh_answers("<html>oops</html>").is_empty());
         assert!(parse_doh_answers("{}").is_empty());
         assert!(parse_doh_answers(r#"{"Answer":[]}"#).is_empty());
+    }
+
+    /// Домен в DoH-URL экранируется (домен приходит из импорта/подписки).
+    #[test]
+    fn doh_url_percent_encodes_host() {
+        assert_eq!(
+            doh_url("1.1.1.1", "vpn.example.com", "A"),
+            "https://1.1.1.1/dns-query?name=vpn.example.com&type=A"
+        );
+        assert_eq!(
+            doh_url("8.8.8.8", "evil.example.com&type=AAAA#x", "AAAA"),
+            "https://8.8.8.8/dns-query?name=evil.example.com%26type%3DAAAA%23x&type=AAAA"
+        );
+        // IPv6-литерал (для полноты) тоже не ломает запрос.
+        assert_eq!(
+            doh_url("1.1.1.1", "2001:db8::1", "A"),
+            "https://1.1.1.1/dns-query?name=2001%3Adb8%3A%3A1&type=A"
+        );
     }
 }

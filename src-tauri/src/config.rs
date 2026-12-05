@@ -239,7 +239,14 @@ fn generate_tun(
     let mut servers = vec![remote_dns, local_dns];
     #[cfg_attr(target_os = "windows", allow(unused_mut))]
     let mut domain_resolver = "local";
-    #[cfg(not(target_os = "windows"))]
+    // hosts-сервер с заранее разрезолвленным IP домена сервера — на ВСЕХ ОС:
+    // иначе ядро резолвит домен сервера системным резолвером, а это plaintext-
+    // DNS к ISP уже после включения туннеля.
+    // - macOS/прочие: он же глобальный `default_domain_resolver` (проверено).
+    // - Windows: глобальный резолвер оставляем `local` (проверенная схема:
+    //   direct/RU-split/DNS-правила работают как раньше), а hosts подключаем
+    //   ТОЛЬКО к proxy-outbound через `domain_resolver` — там резолвится
+    //   исключительно адрес сервера профиля.
     if !bootstrap_ips.is_empty() {
         if let Some(host) = server_domain(&profile.outbound) {
             let ips: Vec<String> = bootstrap_ips.iter().map(|ip| ip.to_string()).collect();
@@ -248,7 +255,10 @@ fn generate_tun(
                 "tag": "bootstrap",
                 "predefined": { host: ips }
             }));
-            domain_resolver = "bootstrap";
+            #[cfg(not(target_os = "windows"))]
+            {
+                domain_resolver = "bootstrap";
+            }
         }
     }
 
@@ -379,12 +389,22 @@ fn generate_tun(
         tun_inbound["route_exclude_address"] = json!(excludes);
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut proxy_outbound = outbound_to_json(&profile.outbound);
+    // Windows: домен сервера резолвим через hosts-бутстрап (предрезолв в Rust по
+    // DoH), а не системным резолвером — иначе имя VPN-сервера уходит plaintext
+    // к ISP при каждом переподключении/истечении DNS-кэша.
+    #[cfg(target_os = "windows")]
+    if !bootstrap_ips.is_empty() && server_domain(&profile.outbound).is_some() {
+        proxy_outbound["domain_resolver"] = json!("bootstrap");
+    }
+
     json!({
         "log": { "level": "warn", "timestamp": true },
         "dns": dns,
         "inbounds": [tun_inbound],
         "outbounds": [
-            outbound_to_json(&profile.outbound),
+            proxy_outbound,
             { "type": "direct", "tag": "direct" }
         ],
         "route": route,
@@ -1203,6 +1223,60 @@ mod tests {
         let cfg = generate(&domain_profile(), Mode::Tun, 2080, &Routing::default(), None, &ips, false, TunStack::Gvisor);
         let addr = cfg["inbounds"][0]["address"].as_array().unwrap();
         assert_eq!(addr.len(), 1);
+    }
+
+    /// Windows TUN: предрезолв домена сервера (DoH в Rust) обязан попасть в
+    /// конфиг, иначе ядро резолвит имя VPN-сервера системным резолвером
+    /// (plaintext-утечка к ISP). Глобальный резолвер при этом прежний (`local`),
+    /// hosts подключается только к proxy-outbound.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn tun_windows_preresolved_bootstrap_pins_server_domain() {
+        let ips = vec!["5.6.7.8".parse::<std::net::IpAddr>().unwrap()];
+        let cfg = generate(
+            &domain_profile(),
+            Mode::Tun,
+            2080,
+            &Routing::default(),
+            None,
+            &ips,
+            false,
+            TunStack::Gvisor,
+        );
+        let servers = cfg["dns"]["servers"].as_array().unwrap();
+        let hosts = servers
+            .iter()
+            .find(|s| s["type"] == "hosts")
+            .expect("hosts-сервер с предрезолвленным IP");
+        assert_eq!(hosts["predefined"]["vpn.example.com"][0], "5.6.7.8");
+        // Глобальная схема Windows не меняется.
+        assert_eq!(cfg["route"]["default_domain_resolver"]["server"], "local");
+        // Только proxy-outbound резолвит адрес сервера через бутстрап.
+        assert_eq!(cfg["outbounds"][0]["domain_resolver"], "bootstrap");
+        // Anti-loop: IP сервера исключён из маршрутов TUN.
+        let excludes = cfg["inbounds"][0]["route_exclude_address"]
+            .as_array()
+            .unwrap();
+        assert!(excludes.iter().any(|value| value == "5.6.7.8/32"));
+        assert_eq!(cfg["inbounds"][0]["strict_route"], true);
+
+        // IP-литерал сервера / пустой предрезолв → ни hosts, ни domain_resolver.
+        let cfg = generate(
+            &socks_profile(),
+            Mode::Tun,
+            2080,
+            &Routing::default(),
+            None,
+            &ips,
+            false,
+            TunStack::Gvisor,
+        );
+        assert!(cfg["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["type"] != "hosts"));
+        assert!(cfg["outbounds"][0].get("domain_resolver").is_none());
     }
 
     #[test]

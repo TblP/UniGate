@@ -122,6 +122,8 @@ pub fn create_profile(
     name: String,
     outbound: Outbound,
 ) -> Result<Profile, String> {
+    // Reality без домена маскировки (SNI) неработоспособен — не сохраняем.
+    validate_tls(&outbound)?;
     let mut all = profiles::list(&app)?;
     let profile = Profile {
         id: Uuid::new_v4().to_string(),
@@ -137,6 +139,8 @@ pub fn create_profile(
 /// Обновляет существующий профиль (по id). Ошибка, если не найден.
 #[tauri::command]
 pub fn update_profile(app: tauri::AppHandle, profile: Profile) -> Result<Profile, String> {
+    // Та же проверка, что и при импорте/подключении (Reality без SNI — не сохраняем).
+    validate_tls(&profile.outbound)?;
     let mut all = profiles::list(&app)?;
     let idx = all
         .iter()
@@ -202,21 +206,31 @@ pub async fn add_subscription(
     url: String,
 ) -> Result<Subscription, String> {
     let body = subscriptions::fetch(&url, false).await?;
-    let (parsed, skipped) = subscriptions::parse_list(&body);
+    let (parsed, mut skipped) = subscriptions::parse_list(&body);
     if parsed.is_empty() {
         return Err("в подписке не найдено серверов".into());
     }
     let sub_id = Uuid::new_v4().to_string();
 
     let mut profs = profiles::list(&app)?;
-    let count = parsed.len();
+    let mut count = 0;
     for (pname, outbound) in parsed {
+        // Один неработающий сервер (Reality без домена) не валит всю подписку —
+        // пропускаем и учитываем в skipped.
+        if validate_tls(&outbound).is_err() {
+            skipped += 1;
+            continue;
+        }
         profs.push(Profile {
             id: Uuid::new_v4().to_string(),
             name: pname,
             outbound,
             subscription_id: Some(sub_id.clone()),
         });
+        count += 1;
+    }
+    if count == 0 {
+        return Err("в подписке нет валидных серверов".into());
     }
     profiles::save_all(&app, &profs)?;
 
@@ -246,7 +260,7 @@ pub async fn update_subscription(
         .position(|s| s.id == id)
         .ok_or_else(|| format!("подписка {id} не найдена"))?;
     let body = subscriptions::fetch(&subs[idx].url, true).await?;
-    let (parsed, skipped) = subscriptions::parse_list(&body);
+    let (parsed, mut skipped) = subscriptions::parse_list(&body);
     if parsed.is_empty() {
         return Err("в подписке не найдено серверов".into());
     }
@@ -256,14 +270,23 @@ pub async fn update_subscription(
         .into_iter()
         .filter(|p| p.subscription_id.as_deref() != Some(id.as_str()))
         .collect();
-    let count = parsed.len();
+    let mut count = 0;
     for (pname, outbound) in parsed {
+        // Битый сервер пропускаем и учитываем в skipped, а не валим всю подписку.
+        if validate_tls(&outbound).is_err() {
+            skipped += 1;
+            continue;
+        }
         profs.push(Profile {
             id: Uuid::new_v4().to_string(),
             name: pname,
             outbound,
             subscription_id: Some(id.clone()),
         });
+        count += 1;
+    }
+    if count == 0 {
+        return Err("в подписке нет валидных серверов".into());
     }
     profiles::save_all(&app, &profs)?;
 

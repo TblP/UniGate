@@ -223,7 +223,14 @@ pub fn validate_tls(outbound: &Outbound) -> Result<(), String> {
         .ok_or_else(|| {
             "Reality-профиль без SNI: укажите домен маскировки (sni)".to_string()
         })?;
-    if sni.parse::<std::net::IpAddr>().is_ok() {
+    if sni.parse::<std::net::IpAddr>().is_ok()
+        // `[2001:db8::1]` — тоже литерал: `IpAddr` не парсит скобки, а в SNI
+        // скобочная форма всё равно не валидный домен и ломает рукопожатие.
+        || sni
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+    {
         return Err(format!(
             "Reality SNI «{sni}» не может быть IP-адресом — нужен домен маскировки"
         ));
@@ -465,6 +472,9 @@ mod tests {
         // SNI-литерал IP — ошибка
         assert!(validate_tls(&reality_profile("1.2.3.4", Some("1.2.3.4"))).is_err());
         assert!(validate_tls(&reality_profile("1.2.3.4", Some("2001:db8::1"))).is_err());
+        // скобочный IPv6-литерал — тоже IP, а не домен
+        assert!(validate_tls(&reality_profile("1.2.3.4", Some("[2001:db8::1]"))).is_err());
+        assert!(validate_tls(&reality_profile("1.2.3.4", Some("[1.2.3.4]"))).is_err());
         // self-steal: SNI = собственный домен, совпадающий с адресом сервера — допустим
         assert!(validate_tls(&reality_profile("vpn.example.com", Some("vpn.example.com"))).is_ok());
         // чужой/соседний домен маскировки — ок
