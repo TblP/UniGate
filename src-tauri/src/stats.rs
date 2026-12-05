@@ -69,18 +69,23 @@ pub fn start_polling(
         Source::SingBox,
         #[cfg(not(target_os = "android"))]
         Some(secret),
+        CLASH_API_PORT,
     );
 }
 
+/// `port` — локальный HTTP-эндпоинт метрик ядра. У sing-box это Clash API
+/// (`CLASH_API_PORT`), у Xray — случайный высокий порт сессии (у его metrics
+/// нет авторизации, см. `connection::connect`).
 pub fn start_polling_for(
     app: AppHandle,
     source: Source,
     #[cfg(not(target_os = "android"))] secret: Option<String>,
+    port: u16,
 ) {
     let session = POLL_SESSION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     tauri::async_runtime::spawn(async move {
         let Ok(client) = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build() else { return };
-        let url = format!("http://127.0.0.1:{CLASH_API_PORT}{}", source.path());
+        let url = format!("http://127.0.0.1:{port}{}", source.path());
         let mut last: Option<(u64, u64, std::time::Instant)> = None;
 
         loop {

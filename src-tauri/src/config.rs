@@ -13,6 +13,31 @@ use serde_json::{json, Value};
 pub const CLASH_API_PORT: u16 = 9090;
 pub const XRAY_TRAFFIC_TAG: &str = "unigate-xhttp";
 
+/// Публичные DoH-резолверы для проксируемого трафика. Один выбирается на
+/// сессию (см. `pick_dns`): у всех пользователей одинаковый резолвер — лишний
+/// признак для фильтрации, а разные адреса дают устойчивость к блокировке.
+const REMOTE_DNS_POOL: [&str; 3] = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
+/// Локальный резолвер (мимо TUN) на не-Windows. Только RU-надёжные DoH
+/// (Яндекс/Google DoH): эти запросы идут напрямую, не через туннель, поэтому
+/// 1.1.1.1/9.9.9.9 в пул не берём — в РФ они периодически подтормаживают и
+/// RU-домены (bypass_ru) переставали бы резолвиться.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const LOCAL_DNS_POOL: [&str; 2] = ["77.88.8.8", "8.8.8.8"];
+
+/// Случайный элемент пула на текущую сессию. `RandomState` рандомизирован
+/// на процесс, время добавляет разнообразие между переподключениями.
+fn pick_dns(pool: &[&'static str]) -> &'static str {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0),
+    );
+    pool[(hasher.finish() as usize) % pool.len()]
+}
+
 /// Полный конфиг sing-box по режиму. `geoip_ru` — путь к geoip-ru.srs (для RU-обхода).
 /// `bootstrap_ips` — заранее разрезолвленные IP домена сервера (macOS TUN,
 /// см. комментарий про DNS-бутстрап в `generate_tun`); пустой список = нет.
@@ -184,22 +209,31 @@ fn generate_tun(
     //
     // `local`:
     // - Windows: `{type:"local"}` — системный резолвер, ходит мимо tun по
-    //   underlying-сети. Работает стабильно.
-    // - macOS/прочие: явный публичный upstream (77.88.8.8, Яндекс.DNS) БЕЗ detour.
+    //   underlying-сети. Работает стабильно (проверенный конфиг, не меняем).
+    // - macOS/прочие: DoH (`type:"https"`, публичный upstream) БЕЗ detour.
     //   `{type:"local"}` там даёт дедлок при активном СТОРОННЕМ VPN (системный
     //   резолвер = его локальный стаб, молчит, когда наш tun перехватил трафик).
     //   DNS-серверы без detour ходят через default-dialer, привязанный
     //   `auto_detect_interface` к физическому интерфейсу и минующий tun.
     //   `detour:"direct"` тут НЕЛЬЗЯ — sing-box падает «detour to an empty
-    //   direct outbound makes no sense».
+    //   direct outbound makes no sense». TCP/TLS (DoH) устойчивее UDP:53.
     // - `bootstrap` (только не-Windows) = hosts-сервер с заранее разрезолвленными
     //   IP домена сервера (резолвим в Rust ДО запуска ядра). Подъём туннеля не
-    //   зависит от доступности 77.88.8.8 (сети с фильтрацией стороннего DNS).
+    //   зависит от доступности внешнего резолвера (сети с фильтрацией DNS).
     #[cfg(target_os = "windows")]
     let local_dns = json!({ "type": "local", "tag": "local" });
     #[cfg(not(target_os = "windows"))]
-    let local_dns = json!({ "type": "udp", "tag": "local", "server": "77.88.8.8" });
-    let remote_dns = json!({ "type": "https", "tag": "remote", "server": "8.8.8.8", "detour": "proxy" });
+    let local_dns = json!({
+        "type": "https",
+        "tag": "local",
+        "server": pick_dns(&LOCAL_DNS_POOL)
+    });
+    let remote_dns = json!({
+        "type": "https",
+        "tag": "remote",
+        "server": pick_dns(&REMOTE_DNS_POOL),
+        "detour": "proxy"
+    });
 
     #[cfg_attr(target_os = "windows", allow(unused_mut))]
     let mut servers = vec![remote_dns, local_dns];
@@ -484,6 +518,9 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             if *insecure {
                 tls["insecure"] = json!(true);
             }
+            // Hysteria2 не имеет TlsOpts — uTLS fingerprint всегда "chrome":
+            // QUIC-транспорт иначе выдаёт себя отпечатком Go.
+            tls["utls"] = json!({ "enabled": true, "fingerprint": "chrome" });
             let mut v = json!({
                 "type": "hysteria2",
                 "tag": "proxy",
@@ -587,6 +624,8 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             "server_port": port,
             "username": username,
             "password": password,
+            // Без uTLS: sing-box отвергает `utls` на naive-outbound (HTTP/2
+            // CONNECT поверх Chromium-совместимого TLS-стека).
             "tls": { "enabled": true },
             "udp_over_http3": *udp_over_http3
         }),
@@ -638,9 +677,14 @@ fn apply_tls(v: &mut Value, tls: &TlsOpts) {
     if !tls.alpn.is_empty() {
         t["alpn"] = json!(tls.alpn);
     }
-    if let Some(fp) = &tls.fingerprint {
-        t["utls"] = json!({ "enabled": true, "fingerprint": fp });
-    }
+    // uTLS включаем ВСЕГДА: для TLS-протоколов sing-box без uTLS отправляет
+    // обычный Go-ClientHello, который легко отличить от браузерного (и ТСПУ
+    // это делает). Явный fingerprint из профиля/ссылки имеет приоритет,
+    // иначе — "chrome" (fallback, не меняет уже настроенные профили).
+    t["utls"] = json!({
+        "enabled": true,
+        "fingerprint": tls.fingerprint.as_deref().unwrap_or("chrome")
+    });
     if let Some(pbk) = &tls.reality_public_key {
         let mut r = json!({ "enabled": true, "public_key": pbk });
         if let Some(sid) = &tls.reality_short_id {
@@ -651,7 +695,12 @@ fn apply_tls(v: &mut Value, tls: &TlsOpts) {
     v["tls"] = t;
 }
 
-pub fn enable_xray_traffic(config: &mut Value) {
+/// Включает сбор статистики Xray и её HTTP-эндпоинт на `127.0.0.1:metrics_port`.
+///
+/// Порт передаётся вызывающим (`connect()` выбирает случайный высокий порт):
+/// у metrics Xray нет авторизации, поэтому фиксированный 9090 был бы открыт
+/// любому локальному процессу. sing-box и Xray в сессии взаимоисключающие.
+pub fn enable_xray_traffic(config: &mut Value, metrics_port: u16) {
     config["outbounds"][0]["tag"] = json!(XRAY_TRAFFIC_TAG);
     config["stats"] = json!({});
     config["policy"]["system"] = json!({
@@ -659,7 +708,7 @@ pub fn enable_xray_traffic(config: &mut Value) {
         "statsOutboundDownlink": true,
     });
     // The two cores are mutually exclusive within a session.
-    config["metrics"] = json!({ "listen": format!("127.0.0.1:{CLASH_API_PORT}") });
+    config["metrics"] = json!({ "listen": format!("127.0.0.1:{metrics_port}") });
 }
 
 pub fn xray_xhttp(outbound: &Outbound, local_port: u16) -> Result<Value, String> {
@@ -676,10 +725,24 @@ pub fn xray_xhttp(outbound: &Outbound, local_port: u16) -> Result<Value, String>
     for (key, value) in [("path", path), ("host", host), ("mode", mode)] {
         if let Some(value) = value { transport[key] = json!(value); }
     }
-    if let Some(extra) = extra { transport["extra"] = extra.clone(); }
+    // xPaddingBytes маскирует размеры XHTTP-пакетов (иначе длины запросов
+    // выдают прокси). Профиль без `extra` или без этого поля получает
+    // дефолт 100-1000, остальное (`mode`, `downloadSettings`) не трогаем.
+    const XHTTP_PADDING: &str = "100-1000";
+    match extra {
+        Some(value) => {
+            let mut value = value.clone();
+            if value.is_object() && value.get("xPaddingBytes").is_none() {
+                value["xPaddingBytes"] = json!(XHTTP_PADDING);
+            }
+            transport["extra"] = value;
+        }
+        None => transport["extra"] = json!({ "xPaddingBytes": XHTTP_PADDING }),
+    }
     let mut tls_settings = json!({ "allowInsecure": tls.insecure });
     if let Some(sni) = &tls.sni { tls_settings["serverName"] = json!(sni); }
-    if let Some(fp) = &tls.fingerprint { tls_settings["fingerprint"] = json!(fp); }
+    // uTLS по умолчанию chrome — иначе Go ClientHello (JA3-палево).
+    tls_settings["fingerprint"] = json!(tls.fingerprint.as_deref().unwrap_or("chrome"));
     if !tls.alpn.is_empty() { tls_settings["alpn"] = json!(tls.alpn); }
     Ok(json!({
         "log": { "loglevel": "warning", "access": "none" },
@@ -832,7 +895,11 @@ pub fn xdrive_android_dns_bypass(cfg: &mut Value) {
 fn apply_transport(v: &mut Value, transport: &Option<Transport>) {
     let Some(transport) = transport else { return };
     v["transport"] = match transport {
-        Transport::Xhttp { .. } => json!({ "type": "xhttp" }),
+        // XHTTP обслуживается ТОЛЬКО движком Xray (см. `xray_xhttp`), в конфиг
+        // sing-box этот транспорт попадать не должен: sing-box не знает тип
+        // "xhttp" и падает на проверке конфига. connect()/export() ветвятся на
+        // Xray раньше, здесь оставляем no-op как страховку.
+        Transport::Xhttp { .. } => return,
         Transport::Ws { path, host } => {
             let mut t = json!({ "type": "ws" });
             if let Some(p) = path {
@@ -1071,12 +1138,15 @@ mod tests {
         // `remote` — через туннель
         assert_eq!(servers[0]["detour"], "proxy");
         // `local` — явный публичный upstream БЕЗ detour (default-dialer мимо tun);
-        // НЕ системный резолвер (дедлок при стороннем VPN) и НЕ detour:direct (fatal)
+        // НЕ системный резолвер (дедлок при стороннем VPN) и НЕ detour:direct (fatal).
+        // На не-Windows это DoH (устойчивее UDP:53); на Windows — системный.
         #[cfg(not(target_os = "windows"))]
         {
-            assert_eq!(servers[1]["type"], "udp");
+            assert_eq!(servers[1]["type"], "https");
             assert!(servers[1]["server"].is_string());
         }
+        #[cfg(target_os = "windows")]
+        assert_eq!(servers[1]["type"], "local");
         assert!(servers[1].get("detour").is_none());
         assert_eq!(cfg["route"]["default_domain_resolver"]["server"], "local");
     }
@@ -1204,5 +1274,184 @@ mod tests {
             "domain": ["www.googleapis.com", "oauth2.googleapis.com"],
             "action": "route", "server": "local"
         }]));
+    }
+
+    /// A1: uTLS включён всегда; явный fingerprint из профиля/ссылки главнее.
+    #[test]
+    fn utls_defaults_to_chrome_and_keeps_explicit_fingerprint() {
+        let mut v = json!({});
+        apply_tls(&mut v, &TlsOpts { enabled: true, ..TlsOpts::default() });
+        assert_eq!(v["tls"]["utls"], json!({ "enabled": true, "fingerprint": "chrome" }));
+
+        let mut v = json!({});
+        apply_tls(
+            &mut v,
+            &TlsOpts {
+                enabled: true,
+                fingerprint: Some("firefox".into()),
+                ..TlsOpts::default()
+            },
+        );
+        assert_eq!(v["tls"]["utls"]["fingerprint"], "firefox");
+
+        // TLS выключен — ни tls, ни utls не появляются
+        let mut v = json!({});
+        apply_tls(&mut v, &TlsOpts::default());
+        assert!(v.get("tls").is_none());
+    }
+
+    fn hysteria2_profile() -> Profile {
+        Profile {
+            id: "h".into(),
+            name: "h".into(),
+            outbound: Outbound::Hysteria2 {
+                server: "1.2.3.4".into(),
+                port: 443,
+                password: "pw".into(),
+                sni: Some("ex.com".into()),
+                insecure: false,
+                obfs_password: None,
+                up_mbps: None,
+                down_mbps: None,
+            },
+            subscription_id: None,
+        }
+    }
+
+    /// A2: Hysteria2 (без TlsOpts) получает uTLS chrome жёстко.
+    #[test]
+    fn hysteria2_gets_chrome_utls() {
+        let cfg = generate(
+            &hysteria2_profile(),
+            Mode::Proxy,
+            2080,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+        );
+        let tls = &cfg["outbounds"][0]["tls"];
+        assert_eq!(tls["enabled"], true);
+        assert_eq!(tls["utls"], json!({ "enabled": true, "fingerprint": "chrome" }));
+    }
+
+    fn xhttp_outbound() -> Outbound {
+        Outbound::Vless {
+            server: "1.2.3.4".into(),
+            port: 443,
+            uuid: "uuid".into(),
+            flow: None,
+            tls: TlsOpts {
+                enabled: true,
+                sni: Some("ex.com".into()),
+                ..TlsOpts::default()
+            },
+            transport: Some(Transport::Xhttp {
+                path: Some("/x".into()),
+                host: Some("ex.com".into()),
+                mode: Some("auto".into()),
+                extra: None,
+            }),
+        }
+    }
+
+    /// A4: транспорт XHTTP не должен попадать в одиночный конфиг sing-box.
+    #[test]
+    fn xhttp_transport_never_reaches_singbox_config() {
+        let profile = Profile {
+            id: "x".into(),
+            name: "x".into(),
+            outbound: xhttp_outbound(),
+            subscription_id: None,
+        };
+        let cfg = generate(
+            &profile,
+            Mode::Proxy,
+            2080,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+        );
+        assert!(
+            serde_json::to_string(&cfg).unwrap().find("xhttp").is_none(),
+            "в конфиге sing-box не должно быть строки xhttp"
+        );
+        assert!(cfg["outbounds"][0].get("transport").is_none());
+        // Остальной outbound при этом цел: это всё ещё VLESS+TLS.
+        assert_eq!(cfg["outbounds"][0]["type"], "vless");
+        assert_eq!(cfg["outbounds"][0]["tls"]["utls"]["fingerprint"], "chrome");
+    }
+
+    /// A5: порт metrics Xray передаётся вызывающим (не фиксированный 9090).
+    #[test]
+    fn xray_metrics_uses_provided_port() {
+        let mut cfg = json!({ "outbounds": [{ "tag": "proxy" }] });
+        enable_xray_traffic(&mut cfg, 41234);
+        assert_eq!(cfg["metrics"]["listen"], "127.0.0.1:41234");
+        assert_eq!(cfg["outbounds"][0]["tag"], XRAY_TRAFFIC_TAG);
+    }
+
+    /// A12: выбор резолвера на сессию всегда из пула.
+    #[test]
+    fn dns_resolver_pools_return_members() {
+        for _ in 0..100 {
+            assert!(REMOTE_DNS_POOL.contains(&pick_dns(&REMOTE_DNS_POOL)));
+            assert!(LOCAL_DNS_POOL.contains(&pick_dns(&LOCAL_DNS_POOL)));
+        }
+    }
+
+    /// A10/A12: DNS-серверы TUN-конфига берутся из пулов; на не-Windows
+    /// локальный резолвер — DoH без detour, на Windows — системный.
+    #[test]
+    fn tun_dns_servers_come_from_pools() {
+        let cfg = generate(
+            &socks_profile(),
+            Mode::Tun,
+            2080,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+        );
+        let servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert_eq!(servers[0]["type"], "https");
+        assert!(REMOTE_DNS_POOL.contains(&servers[0]["server"].as_str().unwrap()));
+        assert_eq!(servers[0]["detour"], "proxy");
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(servers[1]["type"], "https");
+            assert!(LOCAL_DNS_POOL.contains(&servers[1]["server"].as_str().unwrap()));
+            assert!(servers[1].get("detour").is_none());
+        }
+        #[cfg(target_os = "windows")]
+        assert_eq!(servers[1]["type"], "local");
+    }
+
+    /// A13: XHTTP без `extra` получает дефолтный xPaddingBytes, mode не меняется.
+    #[test]
+    fn xhttp_extra_gets_default_padding() {
+        let cfg = xray_xhttp(&xhttp_outbound(), 2080).unwrap();
+        let xhttp = &cfg["outbounds"][0]["streamSettings"]["xhttpSettings"];
+        assert_eq!(xhttp["extra"]["xPaddingBytes"], "100-1000");
+        assert_eq!(xhttp["mode"], "auto");
+
+        // extra есть, но без xPaddingBytes — поле добавляется, остальное цело.
+        let mut o = xhttp_outbound();
+        if let Outbound::Vless { transport, .. } = &mut o {
+            *transport = Some(Transport::Xhttp {
+                path: None,
+                host: None,
+                mode: None,
+                extra: Some(json!({ "downloadSettings": { "address": "dl.example" } })),
+            });
+        }
+        let cfg = xray_xhttp(&o, 2080).unwrap();
+        let xhttp = &cfg["outbounds"][0]["streamSettings"]["xhttpSettings"];
+        assert_eq!(xhttp["extra"]["xPaddingBytes"], "100-1000");
+        assert_eq!(xhttp["extra"]["downloadSettings"]["address"], "dl.example");
     }
 }

@@ -386,7 +386,19 @@ mod tests {
         assert_eq!(stream["xhttpSettings"]["path"], "/demo");
         assert_eq!(stream["xhttpSettings"]["extra"]["noGRPCHeader"], true);
         assert_eq!(crate::import::parse(&super::to_share(&name, &outbound)).unwrap().1, outbound);
-        assert_eq!(crate::import::parse(&super::to_json(&outbound)).unwrap().1, outbound);
+        // `to_json` собирается через `xray_xhttp`, который добавляет дефолтный
+        // xPaddingBytes (Phase A, A13) и uTLS-chrome (A1) — roundtrip их даёт.
+        let mut expected = outbound.clone();
+        if let crate::models::Outbound::Vless {
+            tls,
+            transport: Some(crate::models::Transport::Xhttp { extra: Some(extra), .. }),
+            ..
+        } = &mut expected
+        {
+            extra["xPaddingBytes"] = serde_json::json!("100-1000");
+            tls.fingerprint = Some("chrome".into());
+        }
+        assert_eq!(crate::import::parse(&super::to_json(&outbound)).unwrap().1, expected);
         let shim = crate::config::xray_xhttp_tun_shim(
             &outbound, 2081, "192.0.2.1".parse().unwrap(), "test-secret",
         ).unwrap();

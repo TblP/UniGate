@@ -4,7 +4,7 @@
 //! шлём фронту событие `connection-state`. Если sing-box падает сам —
 //! переводим в `Error` и снимаем системный прокси.
 
-use crate::models::{ConnectionState, Mode, Outbound};
+use crate::models::{validate_tls, ConnectionState, Mode, Outbound};
 use crate::{config, elevation, profiles, settings, stats, storage, sysproxy};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
@@ -206,6 +206,13 @@ pub fn cleanup(app: &AppHandle) {
     if let Ok(path) = storage::path(app, XRAY_TUN_CONF) {
         let _ = std::fs::remove_file(path);
     }
+    // Конфиг awg-shim (приватный ключ) и рабочий конфиг sing-box
+    // (running-config.json содержит пароли профиля) после выхода не нужны.
+    for file in [SHIM_CONF, RUNNING_CONFIG] {
+        if let Ok(path) = storage::path(app, file) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     let _ = sysproxy::disable();
 }
 
@@ -374,7 +381,8 @@ fn kill_orphan_xray(app: &AppHandle) {
 
 async fn start_xray_shim(app: &AppHandle, cfg: &serde_json::Value) -> Result<std::process::Child, String> {
     let exe = xray_exe().ok_or("Xray не найден рядом с UniGate")?;
-    storage::write_json(app, XRAY_TUN_CONF, cfg)?;
+    // Конфиг XDRIVE содержит Google-секреты — пишем с правами 0600 (Unix).
+    storage::write_secret(app, XRAY_TUN_CONF, cfg)?;
     let path = storage::path(app, XRAY_TUN_CONF)?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("run").arg("-c").arg(&path)
@@ -413,9 +421,8 @@ async fn start_xray_shim(app: &AppHandle, cfg: &serde_json::Value) -> Result<std
 /// моменту endpoint разрезолвлен и SOCKS5 слушает. Ошибка старта — из stderr.
 async fn start_awg_shim(app: &AppHandle, conf: &str, password: &str) -> Result<std::process::Child, String> {
     let exe = awg_shim_exe().ok_or("awg-shim не найден рядом с приложением")?;
-    let conf_path = storage::path(app, SHIM_CONF)?;
-    std::fs::write(&conf_path, conf)
-        .map_err(|e| format!("не удалось записать {SHIM_CONF}: {e}"))?;
+    // .conf содержит приватный ключ — пишем атомарно с правами 0600 (Unix).
+    let conf_path = storage::write_text_secret(app, SHIM_CONF, conf)?;
 
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("--conf")
@@ -457,7 +464,7 @@ async fn start_awg_shim(app: &AppHandle, conf: &str, password: &str) -> Result<s
         let tail = lines[lines.len().saturating_sub(3)..].join("\n");
         Err(if tail.is_empty() { line.trim().to_string() } else { tail })
     });
-    match tokio::time::timeout(std::time::Duration::from_secs(10), ready).await {
+    let result = match tokio::time::timeout(std::time::Duration::from_secs(10), ready).await {
         Ok(Ok(Ok(()))) => Ok(child),
         Ok(Ok(Err(msg))) => {
             let _ = child.kill();
@@ -467,7 +474,11 @@ async fn start_awg_shim(app: &AppHandle, conf: &str, password: &str) -> Result<s
             let _ = child.kill();
             Err("awg-shim не ответил за 10 секунд".into())
         }
-    }
+    };
+    // Шим читает .conf один раз при старте (READY = endpoint уже разрезолвлен),
+    // поэтому держать файл с приватным ключом на диске дальше незачем.
+    let _ = std::fs::remove_file(&conf_path);
+    result
 }
 
 /// Доступен ли awg-shim: AmneziaWG тогда идёт через sing-box (split-tunneling
@@ -485,6 +496,10 @@ fn kill_shim(app: &AppHandle) {
                 let _ = shim.kill();
             }
         }
+    }
+    // .conf шима содержит приватный ключ — на диске он не нужен.
+    if let Ok(path) = storage::path(app, SHIM_CONF) {
+        let _ = std::fs::remove_file(path);
     }
     forget_xray_pid(app);
 }
@@ -744,6 +759,32 @@ fn spawn_singbox_root(
         .map_err(|_| "не удалось получить PID sing-box (root)".to_string())
 }
 
+/// Случайный свободный порт в диапазоне 20000..60000 (bind-probe).
+/// Нужен для metrics Xray: у его HTTP-эндпоинта нет авторизации, поэтому
+/// фиксированный порт был бы доступен любому локальному процессу.
+fn random_high_port() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    for _ in 0..32 {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0),
+        );
+        let port = 20_000 + (hasher.finish() % 40_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    // Крайний случай — свободный эфемерный порт от ядра (вне нашего диапазона,
+    // но лучше, чем фиксированный).
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .unwrap_or(20_000)
+}
+
 /// Ждёт освобождения локального порта (проверка bind'ом), poll 150 мс.
 /// true — порт свободен; false — так и не освободился за timeout.
 async fn wait_port_free(port: u16, timeout: std::time::Duration) -> bool {
@@ -860,7 +901,111 @@ fn has_ipv6_route() -> bool {
         .unwrap_or(false)
 }
 
-/// Резолвит домен сервера профиля системным резолвером (best-effort, таймаут 4 с).
+/// Разбирает ответ Cloudflare/Google DoH JSON (`application/dns-json`).
+/// Берём только `Answer[]` с типом A/AAAA; адреса дедуплицируются, IPv4
+/// идут первыми (DNS-стратегия ядра — `ipv4_only`). Невалидный JSON/поля
+/// игнорируются без ошибки.
+fn parse_doh_answers(body: &str) -> Vec<std::net::IpAddr> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(answers) = value.get("Answer").and_then(|answer| answer.as_array()) else {
+        return Vec::new();
+    };
+    let mut v4: Vec<std::net::IpAddr> = Vec::new();
+    let mut v6: Vec<std::net::IpAddr> = Vec::new();
+    for answer in answers {
+        let (Some(record_type), Some(data)) = (
+            answer.get("type").and_then(|value| value.as_u64()),
+            answer.get("data").and_then(|value| value.as_str()),
+        ) else {
+            continue;
+        };
+        let Ok(ip) = data.parse::<std::net::IpAddr>() else {
+            continue; // CNAME и прочее
+        };
+        let bucket = match (record_type, ip) {
+            (1, std::net::IpAddr::V4(_)) => &mut v4,
+            (28, std::net::IpAddr::V6(_)) => &mut v6,
+            _ => continue,
+        };
+        if !bucket.contains(&ip) {
+            bucket.push(ip);
+        }
+    }
+    v4.extend(v6);
+    v4
+}
+
+/// Порядок DoH-серверов: случайная ротация IP-литералов, чтобы один
+/// заблокированный/фильтрующий резолвер не блокировал весь предрезолв.
+fn doh_order() -> [&'static str; 3] {
+    use std::hash::{BuildHasher, Hasher};
+    const DOH: [&str; 3] = ["1.1.1.1", "8.8.8.8", "77.88.8.8"];
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0),
+    );
+    let start = (hasher.finish() as usize) % DOH.len();
+    [DOH[start], DOH[(start + 1) % DOH.len()], DOH[(start + 2) % DOH.len()]]
+}
+
+async fn doh_query(
+    client: &reqwest::Client,
+    resolver: &str,
+    host: &str,
+    record_type: &str,
+) -> Vec<std::net::IpAddr> {
+    let url = format!("https://{resolver}/dns-query?name={host}&type={record_type}");
+    let Ok(response) = client
+        .get(url)
+        .header("Accept", "application/dns-json")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = response.text().await else {
+        return Vec::new();
+    };
+    parse_doh_answers(&body)
+}
+
+/// Резолвит домен через DoH по IP-литералам (системный резолвер не нужен).
+/// Пусто — все резолверы недоступны/не ответили.
+async fn resolve_via_doh(host: &str) -> Vec<std::net::IpAddr> {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+    else {
+        return Vec::new();
+    };
+    for resolver in doh_order() {
+        // IPv4 сначала (стратегия ядра ipv4_only); AAAA — только если A нет
+        // (IPv6-only хост). Последовательно: tokio собран без feature "macros"
+        // (join! недоступен).
+        let v4 = doh_query(&client, resolver, host, "A").await;
+        if !v4.is_empty() {
+            return v4;
+        }
+        let v6 = doh_query(&client, resolver, host, "AAAA").await;
+        if !v6.is_empty() {
+            return v6;
+        }
+    }
+    Vec::new()
+}
+
+/// Резолвит домен сервера профиля (best-effort, таймаут 4 с на попытку).
+/// Сначала DoH по IP-литералам (не зависит от системного резолвера и его
+/// фильтрации), при полной неудаче — прежний системный `getaddrinfo`.
 /// IPv4 — в начале списка (DNS-стратегия ядра ipv4_only). Пусто, если сервер
 /// задан IP-литералом или резолв не удался.
 async fn resolve_server_ips(outbound: &Outbound) -> Vec<std::net::IpAddr> {
@@ -869,7 +1014,16 @@ async fn resolve_server_ips(outbound: &Outbound) -> Vec<std::net::IpAddr> {
         return Vec::new();
     };
     let host = host.to_string();
-    // getaddrinfo блокирующий и может висеть — уводим в blocking-пул с таймаутом
+    let doh = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        resolve_via_doh(&host),
+    )
+    .await
+    .unwrap_or_default();
+    if !doh.is_empty() {
+        return doh;
+    }
+    // Фолбэк: getaddrinfo блокирующий и может висеть — blocking-пул + таймаут.
     let resolve = tauri::async_runtime::spawn_blocking(move || {
         (host.as_str(), 443)
             .to_socket_addrs()
@@ -1101,6 +1255,13 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
         .into_iter()
         .find(|p| p.id == profile_id)
         .ok_or_else(|| format!("профиль {profile_id} не найден"))?;
+
+    // Reality без валидного SNI (домен маскировки) не запустится: падаем до
+    // старта ядра с понятной ошибкой, а не «код 1» от sing-box.
+    if let Err(message) = validate_tls(&profile.outbound) {
+        set_state(&app, ConnectionState::Error { message: message.clone() });
+        return Err(message);
+    }
 
     // AmneziaWG: предпочтительный путь — awg-shim (userspace AWG → локальный
     // SOCKS5): sing-box остаётся мозгом маршрутизации, split-tunneling и
@@ -1355,10 +1516,18 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
             "output": log_path.to_string_lossy()
         });
     }
+    // Metrics Xray не имеют авторизации: слушаем случайный высокий порт этой
+    // сессии. У sing-box остаётся прежний Clash API на CLASH_API_PORT.
+    let xray_metrics_port = if xray_proxy {
+        random_high_port()
+    } else {
+        config::CLASH_API_PORT
+    };
     if xray_proxy {
-        config::enable_xray_traffic(&mut cfg);
+        config::enable_xray_traffic(&mut cfg, xray_metrics_port);
     }
-    if let Err(e) = storage::write_json(&app, RUNNING_CONFIG, &cfg) {
+    // running-config.json содержит пароли/ключи профиля — пишем как секрет.
+    if let Err(e) = storage::write_secret(&app, RUNNING_CONFIG, &cfg) {
         set_state(&app, ConnectionState::Error { message: e.clone() });
         return Err(e);
     }
@@ -1371,7 +1540,7 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
     // Сирота-Xray от аварийной сессии держал бы порт шима — добиваем заранее.
     kill_orphan_xray(&app);
     {
-        let mut ports = vec![config::CLASH_API_PORT];
+        let mut ports = vec![xray_metrics_port];
         if mode == Mode::Proxy {
             ports.push(LOCAL_PORT);
         }
@@ -1510,7 +1679,7 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
 
     // запускаем опрос статистики (живёт, пока Connected)
     if xray_proxy {
-        stats::start_polling_for(app.clone(), stats::Source::Xray, None);
+        stats::start_polling_for(app.clone(), stats::Source::Xray, None, xray_metrics_port);
     } else {
         stats::start_polling(app.clone(), clash_secret);
     }
@@ -2000,8 +2169,18 @@ pub async fn disconnect(app: AppHandle) -> Result<ConnectionState, String> {
     if let Ok(path) = storage::path(&app, XRAY_TUN_CONF) {
         let _ = std::fs::remove_file(path);
     }
+    // .conf awg-shim (приватный ключ) — на диске не нужен (уже удаляется после
+    // READY, здесь страховка для Windows-ветки и аварийных путей).
+    if let Ok(path) = storage::path(&app, SHIM_CONF) {
+        let _ = std::fs::remove_file(path);
+    }
 
     if stop_errors.is_empty() {
+        // Штатное отключение: рабочий конфиг (с паролями профиля) больше не
+        // нужен. При крахе ядра файл остаётся артефактом post-mortem (0600).
+        if let Ok(path) = storage::path(&app, RUNNING_CONFIG) {
+            let _ = std::fs::remove_file(path);
+        }
         set_state(&app, ConnectionState::Disconnected);
         Ok(ConnectionState::Disconnected)
     } else {
@@ -2019,8 +2198,8 @@ pub async fn disconnect(app: AppHandle) -> Result<ConnectionState, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_xdrive_direct_rules, normalize_awg_config_for_macos, parse_vpn_route_prefixes,
-        pin_awg_endpoint, valid_geoip,
+        apply_xdrive_direct_rules, normalize_awg_config_for_macos, parse_doh_answers,
+        parse_vpn_route_prefixes, pin_awg_endpoint, valid_geoip,
     };
     use serde_json::json;
 
@@ -2204,5 +2383,34 @@ mod tests {
     fn macos_awg_keeps_ipv6_routes_when_the_network_supports_ipv6() {
         let config = "[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\n";
         assert_eq!(normalize_awg_config_for_macos(config, true), config);
+    }
+
+    /// A9: разбор DoH-ответа (`application/dns-json`) — только A/AAAA,
+    /// IPv4 первыми, CNAME и мусор игнорируются.
+    #[test]
+    fn doh_answers_parse_a_and_aaaa() {
+        let body = r#"{
+            "Status": 0,
+            "Answer": [
+                { "name": "vpn.example.com", "type": 5, "data": "alias.example.net" },
+                { "name": "vpn.example.com", "type": 1, "data": "5.6.7.8" },
+                { "name": "vpn.example.com", "type": 28, "data": "2001:db8::1" },
+                { "name": "vpn.example.com", "type": 1, "data": "5.6.7.8" },
+                { "name": "vpn.example.com", "type": 1, "data": "not-an-ip" }
+            ]
+        }"#;
+        let ips = parse_doh_answers(body);
+        assert_eq!(
+            ips,
+            vec![
+                "5.6.7.8".parse::<std::net::IpAddr>().unwrap(),
+                "2001:db8::1".parse::<std::net::IpAddr>().unwrap(),
+            ],
+            "IPv4 первым, без дублей, без CNAME"
+        );
+        // Невалидный JSON / пустой ответ — пусто, без паники.
+        assert!(parse_doh_answers("<html>oops</html>").is_empty());
+        assert!(parse_doh_answers("{}").is_empty());
+        assert!(parse_doh_answers(r#"{"Answer":[]}"#).is_empty());
     }
 }

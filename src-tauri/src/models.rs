@@ -23,7 +23,8 @@ pub struct TlsOpts {
     pub insecure: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alpn: Vec<String>,
-    /// uTLS fingerprint (например, "chrome").
+    /// uTLS fingerprint (например, "firefox"). Пусто (`None`) => генератор
+    /// конфига подставляет "chrome" по умолчанию (см. `config::apply_tls`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
     /// Reality public key (если используется Reality).
@@ -190,6 +191,44 @@ impl Outbound {
     pub fn uses_xdrive(&self) -> bool {
         matches!(self, Self::Xdrive { .. })
     }
+}
+
+/// Проверяет TLS-параметры outbound перед сохранением и подключением.
+///
+/// Reality требует настоящий домен маскировки (SNI):
+/// - без SNI sing-box не может построить Reality-рукопожатие (или свалится на IP);
+/// - IP-литерал в SNI ломает проверку сертификата/маскировку.
+///
+/// Self-steal (SNI = собственный домен, который резолвится в этот же сервер и
+/// отдаёт реальный сайт) допустим — поэтому равенство SNI и адреса сервера НЕ
+/// запрещается.
+///
+/// Вызывается из `import_profile` и `connect()` (desktop и Android).
+pub fn validate_tls(outbound: &Outbound) -> Result<(), String> {
+    let tls = match outbound {
+        Outbound::Trojan { tls, .. }
+        | Outbound::Vless { tls, .. }
+        | Outbound::Vmess { tls, .. }
+        | Outbound::Tuic { tls, .. } => tls,
+        _ => return Ok(()),
+    };
+    if tls.reality_public_key.is_none() {
+        return Ok(());
+    }
+    let sni = tls
+        .sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|sni| !sni.is_empty())
+        .ok_or_else(|| {
+            "Reality-профиль без SNI: укажите домен маскировки (sni)".to_string()
+        })?;
+    if sni.parse::<std::net::IpAddr>().is_ok() {
+        return Err(format!(
+            "Reality SNI «{sni}» не может быть IP-адресом — нужен домен маскировки"
+        ));
+    }
+    Ok(())
 }
 
 /// Профиль подключения: именованная обёртка над одним outbound.
@@ -398,5 +437,47 @@ mod tests {
         assert_eq!(back, o);
         assert!(o.uses_xdrive());
         assert!(!Outbound::Socks{server:"x".into(),port:1,username:None,password:None}.uses_xdrive());
+    }
+
+    /// VLESS+Reality с заданным SNI (или без него).
+    fn reality_profile(server: &str, sni: Option<&str>) -> Outbound {
+        Outbound::Vless {
+            server: server.into(),
+            port: 443,
+            uuid: "uuid".into(),
+            flow: Some("xtls-rprx-vision".into()),
+            tls: TlsOpts {
+                enabled: true,
+                sni: sni.map(String::from),
+                reality_public_key: Some("PBK".into()),
+                reality_short_id: Some("ab".into()),
+                ..TlsOpts::default()
+            },
+            transport: None,
+        }
+    }
+
+    #[test]
+    fn reality_requires_domain_sni() {
+        // без SNI — ошибка
+        assert!(validate_tls(&reality_profile("1.2.3.4", None)).is_err());
+        assert!(validate_tls(&reality_profile("1.2.3.4", Some("   "))).is_err());
+        // SNI-литерал IP — ошибка
+        assert!(validate_tls(&reality_profile("1.2.3.4", Some("1.2.3.4"))).is_err());
+        assert!(validate_tls(&reality_profile("1.2.3.4", Some("2001:db8::1"))).is_err());
+        // self-steal: SNI = собственный домен, совпадающий с адресом сервера — допустим
+        assert!(validate_tls(&reality_profile("vpn.example.com", Some("vpn.example.com"))).is_ok());
+        // чужой/соседний домен маскировки — ок
+        assert!(validate_tls(&reality_profile("1.2.3.4", Some("www.leparisien.fr"))).is_ok());
+        // без Reality SNI не требуется
+        let plain = Outbound::Vless {
+            server: "1.2.3.4".into(),
+            port: 443,
+            uuid: "uuid".into(),
+            flow: None,
+            tls: TlsOpts { enabled: true, ..TlsOpts::default() },
+            transport: None,
+        };
+        assert!(validate_tls(&plain).is_ok());
     }
 }

@@ -15,7 +15,8 @@ pub fn list(app: &AppHandle) -> Result<Vec<Subscription>, String> {
 }
 
 pub fn save_all(app: &AppHandle, subs: &[Subscription]) -> Result<(), String> {
-    storage::write_json(app, FILE, subs)
+    // URL подписки часто содержит токен доступа — пишем как секрет.
+    storage::write_secret(app, FILE, subs)
 }
 
 /// Скачивает тело подписки по URL.

@@ -4,7 +4,7 @@
 //! configuration, while a Kotlin `VpnService` owns the system VPN interface
 //! and runs the embedded sing-box libbox library.
 
-use crate::models::{AppMode, ConnectionState, InstalledApp, Mode, Outbound, TunStack};
+use crate::models::{validate_tls, AppMode, ConnectionState, InstalledApp, Mode, Outbound, TunStack};
 use crate::{config, profiles, settings};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -189,6 +189,16 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
         .into_iter()
         .find(|profile| profile.id == profile_id)
         .ok_or_else(|| "Профиль не найден".to_string())?;
+    // Reality без валидного SNI ядро не примет — падаем с понятной ошибкой.
+    if let Err(message) = validate_tls(&profile.outbound) {
+        set_state(
+            &app,
+            ConnectionState::Error {
+                message: message.clone(),
+            },
+        );
+        return Err(message);
+    }
     let app_settings = settings::load(&app)?;
     let mut generated_profile = profile.clone();
     set_state(&app, ConnectionState::Connecting);

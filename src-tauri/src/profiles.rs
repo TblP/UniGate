@@ -12,6 +12,7 @@ pub fn list(app: &AppHandle) -> Result<Vec<Profile>, String> {
 }
 
 /// Перезаписывает весь список профилей на диск.
+/// Профили содержат пароли/ключи/секреты — пишем как секрет (0600 на Unix).
 pub fn save_all(app: &AppHandle, profiles: &[Profile]) -> Result<(), String> {
-    storage::write_json(app, FILE, profiles)
+    storage::write_secret(app, FILE, profiles)
 }

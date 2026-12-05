@@ -1,7 +1,7 @@
 //! Tauri-команды — мост между фронтендом и бэкендом.
 //! Все команды возвращают `Result<_, String>`; строка ошибки приходит на фронт как reject.
 
-use crate::models::{InstalledApp, Outbound, Profile, Settings, Subscription};
+use crate::models::{validate_tls, InstalledApp, Outbound, Profile, Settings, Subscription};
 use crate::{import, profiles, settings, subscriptions};
 #[cfg(desktop)]
 use tauri_plugin_shell::ShellExt;
@@ -168,6 +168,9 @@ pub fn import_profile(
     name: Option<String>,
 ) -> Result<Profile, String> {
     let (parsed_name, outbound) = import::parse(&input)?;
+    // Reality без домена маскировки (SNI) неработоспособен — не даём сохранить
+    // такой профиль, иначе ошибка всплывёт только при подключении.
+    validate_tls(&outbound)?;
     let final_name = name
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty())
