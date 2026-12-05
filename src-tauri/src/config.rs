@@ -849,7 +849,7 @@ pub fn xray_xhttp(outbound: &Outbound, local_port: u16) -> Result<Value, String>
     } = outbound else {
         return Err("Ожидался профиль VLESS + TLS + XHTTP".into());
     };
-    if !tls.enabled || tls.reality_public_key.is_some() {
+    if !tls.enabled {
         return Err("Для XHTTP в этой сборке UniGate нужен TLS".into());
     }
     let mut transport = json!({});
@@ -870,15 +870,40 @@ pub fn xray_xhttp(outbound: &Outbound, local_port: u16) -> Result<Value, String>
         }
         None => transport["extra"] = json!({ "xPaddingBytes": XHTTP_PADDING }),
     }
-    let mut tls_settings = json!({ "allowInsecure": tls.insecure });
-    if let Some(sni) = &tls.sni { tls_settings["serverName"] = json!(sni); }
-    // uTLS по умолчанию chrome — иначе Go ClientHello (JA3-палево).
-    tls_settings["fingerprint"] = json!(tls.fingerprint.as_deref().unwrap_or("chrome"));
-    if !tls.alpn.is_empty() { tls_settings["alpn"] = json!(tls.alpn); }
+    let mut stream = json!({ "network": "xhttp", "xhttpSettings": transport });
+    if let Some(public_key) = &tls.reality_public_key {
+        // Reality: Xray ждёт `security:"reality"` + `realitySettings` (serverName —
+        // домен маскировки, publicKey/shortId — из профиля). uTLS-fingerprint
+        // обязателен, дефолт тот же chrome (иначе Go ClientHello — JA3-палево).
+        let server_name = tls
+            .sni
+            .as_deref()
+            .map(str::trim)
+            .filter(|sni| !sni.is_empty())
+            .unwrap_or(server);
+        let mut reality_settings = json!({
+            "serverName": server_name,
+            "publicKey": public_key,
+            "fingerprint": tls.fingerprint.as_deref().unwrap_or("chrome")
+        });
+        if let Some(sid) = tls.reality_short_id.as_deref().filter(|sid| !sid.is_empty()) {
+            reality_settings["shortId"] = json!(sid);
+        }
+        stream["security"] = json!("reality");
+        stream["realitySettings"] = reality_settings;
+    } else {
+        let mut tls_settings = json!({ "allowInsecure": tls.insecure });
+        if let Some(sni) = &tls.sni { tls_settings["serverName"] = json!(sni); }
+        // uTLS по умолчанию chrome — иначе Go ClientHello (JA3-палево).
+        tls_settings["fingerprint"] = json!(tls.fingerprint.as_deref().unwrap_or("chrome"));
+        if !tls.alpn.is_empty() { tls_settings["alpn"] = json!(tls.alpn); }
+        stream["security"] = json!("tls");
+        stream["tlsSettings"] = tls_settings;
+    }
     let mut proxy = json!({
         "protocol": "vless",
         "settings": { "vnext": [{ "address": server, "port": port, "users": [{"id": uuid, "encryption": "none"}] }] },
-        "streamSettings": { "network": "xhttp", "security": "tls", "xhttpSettings": transport, "tlsSettings": tls_settings }
+        "streamSettings": stream
     });
     apply_xray_send_through(&mut proxy, bind.as_ref());
     Ok(json!({
@@ -914,8 +939,15 @@ pub fn xray_xhttp_tun_shim(
         return Err("XHTTP с отдельным адресом загрузки пока доступен только в режиме прокси".into());
     }
     let Outbound::Vless { server, .. } = outbound else { unreachable!() };
-    if stream["tlsSettings"].get("serverName").is_none() {
-        stream["tlsSettings"]["serverName"] = json!(server);
+    // serverName живёт в том объекте, который выбрала ветка TLS/Reality —
+    // дописывать `tlsSettings` в Reality-стрим нельзя (`security:"reality"`).
+    let security = if stream["security"] == "reality" {
+        "realitySettings"
+    } else {
+        "tlsSettings"
+    };
+    if stream[security].get("serverName").is_none() {
+        stream[security]["serverName"] = json!(server);
     }
     cfg["outbounds"][0]["settings"]["vnext"][0]["address"] = json!(ip.to_string());
     cfg["inbounds"][0]["settings"] = json!({
@@ -1830,6 +1862,90 @@ mod tests {
         assert_eq!(xhttp["extra"]["downloadSettings"]["address"], "dl.example");
     }
 
+    /// Профиль VLESS + XHTTP: `reality` — добавить Reality-ключи.
+    fn xhttp_outbound_with(reality: bool) -> Outbound {
+        let mut o = xhttp_outbound();
+        if reality {
+            if let Outbound::Vless { tls, .. } = &mut o {
+                tls.reality_public_key =
+                    Some("u6A3yQdgW4Cs3Kr9PVrCOqCr-M838rU3JaSOZvn3kXE".into());
+                tls.reality_short_id = Some("0cfc236c".into());
+                tls.fingerprint = Some("chrome".into());
+            }
+        }
+        o
+    }
+
+    /// B7: Reality-профиль XHTTP отдаёт `security:"reality"` + `realitySettings`
+    /// и НЕ содержит `tlsSettings`; flow остаётся None.
+    #[test]
+    fn xray_xhttp_reality_emits_reality_settings() {
+        let cfg = xray_xhttp(&xhttp_outbound_with(true), 2080).unwrap();
+        let ob = &cfg["outbounds"][0];
+        let stream = &ob["streamSettings"];
+        assert_eq!(stream["network"], "xhttp");
+        assert_eq!(stream["security"], "reality");
+        assert!(stream.get("tlsSettings").is_none(), "tlsSettings не должен эмититься");
+        let reality = &stream["realitySettings"];
+        assert_eq!(reality["serverName"], "ex.com");
+        assert_eq!(reality["publicKey"], "u6A3yQdgW4Cs3Kr9PVrCOqCr-M838rU3JaSOZvn3kXE");
+        assert_eq!(reality["shortId"], "0cfc236c");
+        assert_eq!(reality["fingerprint"], "chrome");
+        assert!(ob["settings"]["vnext"][0]["users"][0].get("flow").is_none());
+
+        // Без SNI serverName падает на адрес сервера (Xray требует непустой).
+        let mut o = xhttp_outbound_with(true);
+        if let Outbound::Vless { tls, .. } = &mut o {
+            tls.sni = None;
+        }
+        let cfg = xray_xhttp(&o, 2080).unwrap();
+        let reality = &cfg["outbounds"][0]["streamSettings"]["realitySettings"];
+        assert_eq!(reality["serverName"], "1.2.3.4");
+
+        // Без shortId поле не эмитится.
+        let mut o = xhttp_outbound_with(true);
+        if let Outbound::Vless { tls, .. } = &mut o {
+            tls.reality_short_id = None;
+        }
+        let cfg = xray_xhttp(&o, 2080).unwrap();
+        assert!(cfg["outbounds"][0]["streamSettings"]["realitySettings"]
+            .get("shortId")
+            .is_none());
+    }
+
+    /// B7: обычный (не Reality) XHTTP продолжает эмитить `security:"tls"` +
+    /// `tlsSettings` и не содержит `realitySettings`.
+    #[test]
+    fn xray_xhttp_plain_tls_keeps_tls_settings() {
+        let cfg = xray_xhttp(&xhttp_outbound(), 2080).unwrap();
+        let stream = &cfg["outbounds"][0]["streamSettings"];
+        assert_eq!(stream["security"], "tls");
+        assert_eq!(stream["tlsSettings"]["serverName"], "ex.com");
+        assert_eq!(stream["tlsSettings"]["fingerprint"], "chrome");
+        assert!(stream.get("realitySettings").is_none());
+    }
+
+    /// B7: TUN-шим Reality-профиля не дописывает `tlsSettings` (иначе
+    /// `security:"reality"` и лишний объект рядом), serverName — в realitySettings.
+    #[test]
+    fn xray_xhttp_tun_shim_reality_has_no_tls_settings() {
+        let cfg = xray_xhttp_tun_shim(
+            &xhttp_outbound_with(true),
+            2081,
+            "192.0.2.1".parse().unwrap(),
+            "test-secret",
+        )
+        .unwrap();
+        let stream = &cfg["outbounds"][0]["streamSettings"];
+        assert_eq!(stream["security"], "reality");
+        assert!(stream.get("tlsSettings").is_none());
+        assert_eq!(stream["realitySettings"]["serverName"], "ex.com");
+        assert_eq!(
+            cfg["outbounds"][0]["settings"]["vnext"][0]["address"],
+            "192.0.2.1"
+        );
+    }
+
     fn vless_profile(mux: Option<bool>, bind: Option<BindOpts>) -> Profile {
         Profile {
             id: "v".into(),
@@ -2060,5 +2176,50 @@ mod tests {
             "xray run -test failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// B7: XHTTP+Reality и XHTTP+TLS валидны для настоящего Xray
+    /// (`xray run -test`). Запускается вручную: бинарники в git не хранятся.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "требует xray в src-tauri/binaries (fetch-singbox.ps1)"]
+    fn optional_xhttp_reality_passes_xray_check() {
+        let xray = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join("xray-x86_64-pc-windows-msvc.exe");
+        assert!(xray.exists(), "нет xray: {}", xray.display());
+
+        let reality = xhttp_outbound_with(true);
+        let cases = [
+            ("reality", xray_xhttp(&reality, 2080).unwrap()),
+            ("tls", xray_xhttp(&xhttp_outbound(), 2080).unwrap()),
+            (
+                "reality-shim",
+                xray_xhttp_tun_shim(&reality, 2081, "192.0.2.1".parse().unwrap(), "pw").unwrap(),
+            ),
+        ];
+
+        for (name, mut cfg) in cases {
+            enable_xray_traffic(&mut cfg, 19091);
+            let path = std::env::temp_dir().join(format!("unigate-xhttp-{name}.json"));
+            std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            let out = std::process::Command::new(&xray)
+                .args(["run", "-test", "-c"])
+                .arg(&path)
+                .output()
+                .expect("запуск xray run -test");
+            let _ = std::fs::remove_file(&path);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "xray run -test ({name}) failed:\nstdout: {stdout}\nstderr: {stderr}"
+            );
+            assert!(
+                stdout.contains("Configuration OK"),
+                "xray run -test ({name}): stdout={stdout} stderr={stderr}"
+            );
+            println!("[{name}] stdout tail: {}", stdout.trim());
+        }
     }
 }

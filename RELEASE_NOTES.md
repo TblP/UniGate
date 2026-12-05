@@ -1,49 +1,35 @@
-# UniGate 1.3.1 — настройка TLS в UI, предупреждение о DNS, мультиплексирование и привязка к интерфейсу
+# UniGate 1.3.2 — VLESS XHTTP + Reality
 
 ## Что нового
 
-### Правка TLS-параметров в форме
-- Для импортированных профилей **VLESS / Trojan / VMess / TUIC** теперь можно менять **SNI, TLS-отпечаток (uTLS)** и флаг `insecure` прямо в интерфейсе — без переимпорта. Полезно, чтобы починить домен маскировки Reality (SNI) или отпечаток.
-- Остальные поля профиля (транспорт, Reality-ключи, flow, XHTTP path и т.п.) сохраняются без изменений.
-
-### Предупреждение о DNS вне туннеля
-- Новый флаг **«DNS только через шифрованный канал»** (по умолчанию включён) и предупреждение в «Маршрутизации», когда DNS уходит мимо туннеля: при обходе RU, режиме «только выбранные приложения» или совместимости с другим VPN (OpenVPN). Сам механизм DNS не меняется — это информирование о компромиссе.
-
-### Мультиплексирование (по желанию)
-- Опция **мультиплексирования (smux)** для Trojan/VLESS/VMess: несколько логических потоков в одном соединении, со **случайными** `max_connections`/`min_streams` и паддингом (чтобы параметры не были одинаковыми у всех). По умолчанию выключено.
-- У XDRIVE параметр `mux.concurrency` теперь рандомизируется на сессию (было фиксированное 8).
-
-### Привязка к интерфейсу / IP (для продвинутых)
-- Опциональная привязка исходящего соединения к интерфейсу или IPv4-адресу: `bind_interface` / `inet4_bind_address` для sing-box, `sendThrough` для Xray. По умолчанию выключено; спрятано в разделе «для продвинутых» с предупреждением (привязка к интерфейсу ломается при переходе Wi-Fi↔LTE). Опечатка в IP ловится при сохранении, а не падением ядра.
+### XHTTP поверх Reality
+- Профиль **VLESS + XHTTP** теперь поддерживает **Reality** — раньше XHTTP принимал только обычный TLS.
+- В Xray-конфиг для такого профиля генерируется `security: "reality"` + `realitySettings` (`serverName`, `publicKey`, `shortId`, `fingerprint`), без `tlsSettings`. Обычный TLS-XHTTP не изменился (байт-в-байт).
+- Импорт: ссылка `vless://...&type=xhttp&security=reality&pbk=...&sid=...&sni=...` и Xray JSON с `network: "xhttp"` + `security: "reality"` разбираются в профиль. Reality-ссылка без `pbk` отвергается.
+- TUN-режим: `serverName` пишется в `realitySettings` (раньше в Reality-поток мог попасть лишний `tlsSettings`).
 
 ## Проверено
-- `cargo test --lib` — 87 тестов, 0 падений; `tsc` — 0 ошибок.
-- Сгенерированные конфиги с mux+bind проходят `sing-box check` и `xray run -test`. Без новых опций конфиг прежний (байт-в-байт).
+- `cargo test --lib` — 92 теста, 0 падений; `tsc` — 0 ошибок.
+- Сгенерированные XHTTP-конфиги (Reality, обычный TLS, Reality-TUN-шим) проходят `xray run -test` на 26.11.9.
+- Сквозной тест: клиент XHTTP+Reality → RU-вход → reverse-туннель → зарубежный выход; egress совпадает с выходным сервером.
 
 ## Не затронуто
-Существующие профили и маршрутизация работают как раньше (все новые опции выключены по умолчанию). TUIC не мультиплексируется (QUIC) — sing-box это отвергает.
+Существующие профили (включая VLESS Reality без XHTTP) работают как раньше.
 
 ---
 
 ## English
 
-### Edit TLS params in the form
-- For imported **VLESS / Trojan / VMess / TUIC** profiles you can now change **SNI, TLS fingerprint (uTLS)** and `insecure` in the UI — no re-import needed. Useful to fix a Reality masquerade SNI or fingerprint.
-- All other profile fields (transport, Reality keys, flow, XHTTP path, etc.) are preserved.
-
-### Warning about DNS outside the tunnel
-- New **"DNS only over an encrypted channel"** flag (on by default) and a warning in Routing when DNS leaves the tunnel: RU bypass, "only selected apps" mode, or other-VPN (OpenVPN) compatibility. The DNS mechanism itself is unchanged — this is transparency about the trade-off.
-
-### Multiplexing (opt-in)
-- **smux multiplexing** for Trojan/VLESS/VMess with **random** `max_connections`/`min_streams` and padding. Off by default.
-- XDRIVE `mux.concurrency` is now randomized per session (was fixed 8).
-
-### Interface / IP binding (advanced)
-- Optional outbound source binding to an interface or IPv4 address: `bind_interface` / `inet4_bind_address` for sing-box, `sendThrough` for Xray. Off by default; hidden under "advanced" with a Wi-Fi↔LTE warning. A bad IP is rejected on save instead of crashing the core.
+### XHTTP over Reality
+- **VLESS + XHTTP** profiles now support **Reality** (previously plain TLS only).
+- The generated Xray config uses `security: "reality"` + `realitySettings` (`serverName`, `publicKey`, `shortId`, `fingerprint`) and no `tlsSettings`. Plain-TLS XHTTP is unchanged (byte-for-byte).
+- Import: `vless://...&type=xhttp&security=reality&pbk=...&sid=...&sni=...` links and Xray JSON with `network: "xhttp"` + `security: "reality"` parse into a profile. A Reality link without `pbk` is rejected.
+- TUN mode: `serverName` is written into `realitySettings` (a stray `tlsSettings` could previously be injected into a Reality stream).
 
 ### Verified
-- `cargo test --lib` — 87 tests, 0 failures; `tsc` — 0 errors.
-- Generated mux+bind configs pass `sing-box check` and `xray run -test`. With no new options the config is unchanged (byte-for-byte).
+- `cargo test --lib` — 92 tests, 0 failures; `tsc` — 0 errors.
+- Generated XHTTP configs (Reality, plain TLS, Reality TUN shim) pass `xray run -test` on 26.11.9.
+- End-to-end: XHTTP+Reality client → RU entry → reverse tunnel → foreign exit; egress matches the exit server.
 
 ### Unchanged
-Existing profiles and routing behave as before (all new options are off by default). TUIC is not multiplexed (QUIC) — sing-box rejects it.
+Existing profiles (including VLESS Reality without XHTTP) behave as before.

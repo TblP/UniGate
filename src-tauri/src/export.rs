@@ -413,6 +413,47 @@ mod tests {
         assert_eq!(shim["outbounds"][0]["streamSettings"]["tlsSettings"]["serverName"], "example.test");
     }
     #[test]
+    fn xhttp_reality_share_and_xray_config_roundtrip() {
+        // B7: XHTTP + Reality — ссылка и полный Xray-конфиг сохраняют профиль.
+        let link = "vless://11111111-1111-1111-1111-111111111111@example.test:443\
+?encryption=none&security=reality&type=xhttp&mode=auto&path=%2Fdemo\
+&sni=www.example.com&fp=chrome&pbk=PUBKEY&sid=ab12#XR";
+        let (name, outbound) = crate::import::parse(link).unwrap();
+        assert!(outbound.uses_xhttp());
+
+        let config = crate::config::xray_xhttp(&outbound, 2080).unwrap();
+        let stream = &config["outbounds"][0]["streamSettings"];
+        assert_eq!(stream["security"], "reality");
+        assert!(stream.get("tlsSettings").is_none());
+        assert_eq!(stream["realitySettings"]["serverName"], "www.example.com");
+        assert_eq!(stream["realitySettings"]["publicKey"], "PUBKEY");
+        assert_eq!(stream["realitySettings"]["shortId"], "ab12");
+
+        // Ссылка обратима (имя + профиль байт-в-байт).
+        assert_eq!(
+            crate::import::parse(&super::to_share(&name, &outbound)).unwrap(),
+            (name, outbound.clone())
+        );
+
+        // JSON-представление — тоже (xPaddingBytes и uTLS-chrome добавляются
+        // генератором, поэтому ожидание правим точечно).
+        let mut expected = outbound.clone();
+        if let crate::models::Outbound::Vless {
+            tls,
+            transport: Some(crate::models::Transport::Xhttp { extra, .. }),
+            ..
+        } = &mut expected
+        {
+            *extra = Some(serde_json::json!({ "xPaddingBytes": "100-1000" }));
+            tls.fingerprint = Some("chrome".into());
+        }
+        assert_eq!(
+            crate::import::parse(&super::to_json(&outbound)).unwrap().1,
+            expected
+        );
+    }
+
+    #[test]
     fn naive_share_roundtrip() {
         let input = "naive+https://user:p%40ss@example.com#Na%C3%AFve";
         let (name, outbound) = crate::import::parse(input).unwrap();

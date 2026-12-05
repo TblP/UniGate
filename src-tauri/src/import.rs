@@ -88,11 +88,20 @@ fn parse_vless(url: &Url) -> Result<(String, Outbound), String> {
     let uuid = decode(url.username());
     let p = params_of(url);
     let transport = if p.get("type").is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "xhttp" | "splithttp")) {
-        if !p.get("security").is_some_and(|s| s.eq_ignore_ascii_case("tls"))
+        // XHTTP обслуживает Xray: TLS и Reality оба поддерживаются, а VLESS
+        // Encryption и flow — нет (Reality+XHTTP их не использует).
+        let security = p.get("security").map(|s| s.to_ascii_lowercase());
+        if !matches!(security.as_deref(), Some("tls") | Some("reality"))
             || p.get("encryption").is_some_and(|s| s != "none")
             || p.get("flow").is_some_and(non_empty)
         {
-            return Err("Поддерживается VLESS + TLS + XHTTP без VLESS Encryption и flow".into());
+            return Err("Поддерживается VLESS + TLS/Reality + XHTTP без VLESS Encryption и flow".into());
+        }
+        if security.as_deref() == Some("reality") && !p.get("pbk").is_some_and(non_empty) {
+            return Err("Reality-ссылка XHTTP без public key (pbk)".into());
+        }
+        if security.as_deref() == Some("tls") && p.get("pbk").is_some_and(non_empty) {
+            return Err("Для Reality-ключа XHTTP требуется security=reality".into());
         }
         let extra = p.get("extra").filter(|s| !s.is_empty()).map(|s| {
             serde_json::from_str::<Value>(s).ok().filter(Value::is_object)
@@ -543,11 +552,19 @@ fn xray_to_outbound(xray: &Value) -> Result<Outbound, String> {
             let node = vnext_first(settings)?;
             let user = users_first(node)?;
             let (tls, transport) = xray_stream(stream);
+            // XHTTP обслуживает Xray: пропускаем TLS и Reality, но не VLESS
+            // Encryption и не flow (Reality+XHTTP их не использует).
             if matches!(transport.as_ref(), Some(Transport::Xhttp { .. }))
-                && (!tls.enabled || tls.reality_public_key.is_some() ||
-                    xopt(user, "flow").is_some() || xopt(user, "encryption").is_some_and(|s| s != "none"))
+                && (!tls.enabled || xopt(user, "flow").is_some() ||
+                    xopt(user, "encryption").is_some_and(|s| s != "none"))
             {
-                return Err("Поддерживается VLESS + TLS + XHTTP без VLESS Encryption и flow".into());
+                return Err("Поддерживается VLESS + TLS/Reality + XHTTP без VLESS Encryption и flow".into());
+            }
+            if matches!(transport.as_ref(), Some(Transport::Xhttp { .. }))
+                && xray_stream_security(stream) == Some("reality")
+                && tls.reality_public_key.is_none()
+            {
+                return Err("Reality-профиль XHTTP без publicKey".into());
             }
             Ok(Outbound::Vless {
                 server: xstr(node, "address"),
@@ -634,6 +651,11 @@ fn xdrive_from_xray(settings: Option<&Value>, stream: Option<&Value>) -> Result<
 /// Имя транспорта Xray (`streamSettings.network`).
 fn xray_network(stream: Option<&Value>) -> Option<&str> {
     stream.and_then(|s| s.get("network")).and_then(Value::as_str)
+}
+
+/// Режим безопасности Xray (`streamSettings.security`: tls/reality/none).
+fn xray_stream_security(stream: Option<&Value>) -> Option<&str> {
+    stream.and_then(|s| s.get("security")).and_then(Value::as_str)
 }
 
 /// streamSettings Xray → (TlsOpts, Transport).
@@ -1281,6 +1303,55 @@ mod tests {
             "DisableCookies = off",
         ] {
             assert!(config.contains(field), "missing {field}");
+        }
+    }
+
+    #[test]
+    fn vless_xhttp_reality_link_and_json() {
+        // B7: Reality в XHTTP-ссылке (формат Xray: security=reality + pbk/sid/sni).
+        let link = "vless://11111111-1111-1111-1111-111111111111@ex.com:443\
+?encryption=none&security=reality&type=xhttp&path=%2Fxh&mode=packet-up\
+&sni=www.example.com&fp=chrome&pbk=PUBKEY&sid=ab12#XR";
+        let (name, o) = parse(link).unwrap();
+        assert_eq!(name, "XR");
+        let Outbound::Vless { tls, transport, flow, .. } = &o else {
+            panic!("expected vless");
+        };
+        assert_eq!(flow, &None);
+        assert!(tls.enabled);
+        assert_eq!(tls.sni.as_deref(), Some("www.example.com"));
+        assert_eq!(tls.fingerprint.as_deref(), Some("chrome"));
+        assert_eq!(tls.reality_public_key.as_deref(), Some("PUBKEY"));
+        assert_eq!(tls.reality_short_id.as_deref(), Some("ab12"));
+        match transport {
+            Some(Transport::Xhttp { path, mode, .. }) => {
+                assert_eq!(path.as_deref(), Some("/xh"));
+                assert_eq!(mode.as_deref(), Some("packet-up"));
+            }
+            other => panic!("expected Xhttp, got {other:?}"),
+        }
+
+        // Тот же профиль из полного Xray JSON (network:xhttp + security:reality).
+        let json = serde_json::json!({"outbounds":[{"protocol":"vless","settings":{"vnext":[{
+            "address":"ex.com","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]},
+            "streamSettings":{"network":"xhttp","security":"reality",
+                "xhttpSettings":{"path":"/xh","mode":"packet-up"},
+                "realitySettings":{"serverName":"www.example.com","publicKey":"PUBKEY",
+                    "shortId":"ab12","fingerprint":"chrome"}}}]})
+        .to_string();
+        let (_, from_json) = parse(&json).unwrap();
+        assert_eq!(from_json, o);
+
+        // VLESS Encryption и flow по-прежнему не поддержаны.
+        for bad in [
+            "vless://u@ex.com:443?encryption=none&security=reality&type=xhttp&sni=a.com&pbk=PUBKEY&flow=xtls-rprx-vision",
+            "vless://u@ex.com:443?security=tls&type=xhttp&encryption=mlkem768x25519plus.native.0rtt.AAAA",
+            "vless://u@ex.com:443?security=none&type=xhttp&pbk=PUBKEY",
+            "vless://u@ex.com:443?security=tls&type=xhttp&pbk=PUBKEY",
+            // Reality без public key — Xray не сможет проверить сервер.
+            "vless://u@ex.com:443?security=reality&type=xhttp&sni=a.com&sid=ab12",
+        ] {
+            assert!(parse(bad).is_err(), "должно быть отвергнуто: {bad}");
         }
     }
 
