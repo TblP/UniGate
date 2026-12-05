@@ -9,6 +9,16 @@ export interface TlsOpts {
   fingerprint?: string;
   realityPublicKey?: string;
   realityShortId?: string;
+  /** Мультиплексирование smux (opt-in; не поддерживается TUIC). */
+  mux?: boolean;
+}
+
+/** Необязательная привязка исходящего соединения к интерфейсу/адресу. */
+export interface BindOpts {
+  /** Имя интерфейса ОС (sing-box `bind_interface`). */
+  bindInterface?: string;
+  /** Исходный IPv4-адрес (sing-box `inet4_bind_address`, Xray `sendThrough`). */
+  inet4BindAddress?: string;
 }
 
 export type Transport =
@@ -57,6 +67,8 @@ export type Outbound =
       password: string;
       tls: TlsOpts;
       transport?: Transport;
+      /** Привязка к интерфейсу/IP (opt-in). */
+      bind?: BindOpts;
     }
   | {
       type: "vless";
@@ -66,6 +78,8 @@ export type Outbound =
       flow?: string;
       tls: TlsOpts;
       transport?: Transport;
+      /** Привязка к интерфейсу/IP (opt-in). */
+      bind?: BindOpts;
     }
   | {
       type: "vmess";
@@ -76,6 +90,8 @@ export type Outbound =
       security?: string;
       tls: TlsOpts;
       transport?: Transport;
+      /** Привязка к интерфейсу/IP (opt-in). */
+      bind?: BindOpts;
     }
   | {
       type: "naive";
@@ -94,6 +110,8 @@ export type Outbound =
       password: string;
       congestionControl?: string;
       tls: TlsOpts;
+      /** Привязка к интерфейсу/IP (opt-in). */
+      bind?: BindOpts;
     }
   | {
       // AmneziaWG — отдельный движок; config = готовый .conf
@@ -110,6 +128,8 @@ export type Outbound =
       secrets: string[];
       uuid: string;
       encryption: string;
+      /** Привязка к интерфейсу/IP (opt-in; Xray использует sendThrough). */
+      bind?: BindOpts;
     };
 
 export interface Profile {
@@ -172,6 +192,8 @@ export interface Routing {
   onlyApps: string[];
   /** Приложения напрямую (режим Except). */
   exceptApps: string[];
+  /** B5: предпочтение «только зашифрованный DNS» (по умолчанию true). Информационный флаг. */
+  encryptedDnsOnly: boolean;
 }
 
 export interface Settings {

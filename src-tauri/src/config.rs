@@ -6,7 +6,9 @@
 //!
 //! Формат сверяется со схемой sing-box (зафиксированная версия — см. CLAUDE.md).
 
-use crate::models::{AppMode, Mode, Outbound, Profile, Routing, TlsOpts, Transport, TunStack};
+use crate::models::{
+    AppMode, BindOpts, Mode, Outbound, Profile, Routing, TlsOpts, Transport, TunStack,
+};
 use serde_json::{json, Value};
 
 /// Порт локального Clash API по умолчанию (fallback). Desktop выбирает
@@ -38,6 +40,22 @@ fn pick_dns(pool: &[&'static str]) -> &'static str {
             .unwrap_or(0),
     );
     pool[(hasher.finish() as usize) % pool.len()]
+}
+
+/// Случайное число в диапазоне `[min, max]` (включительно) для «размытия»
+/// параметров мультиплексирования на сессию. Тот же принцип, что у `pick_dns`:
+/// `RandomState` рандомизирован на процесс, время добавляет разнообразие между
+/// переподключениями. Криптостойкость не нужна — это обход отпечатка.
+fn rand_in_range(min: u64, max: u64) -> u64 {
+    debug_assert!(min <= max);
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    hasher.write_u64(nanos);
+    min + hasher.finish() % (max - min + 1)
 }
 
 /// Полный конфиг sing-box по режиму. `geoip_ru` — путь к geoip-ru.srs (для RU-обхода).
@@ -611,6 +629,7 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             password,
             tls,
             transport,
+            bind,
         } => {
             let mut v = json!({
                 "type": "trojan",
@@ -621,6 +640,8 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             });
             apply_tls(&mut v, tls);
             apply_transport(&mut v, transport);
+            apply_multiplex(&mut v, tls);
+            apply_bind(&mut v, bind.as_ref());
             v
         }
         Outbound::Vless {
@@ -630,6 +651,7 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             flow,
             tls,
             transport,
+            bind,
         } => {
             let mut v = json!({
                 "type": "vless",
@@ -643,6 +665,8 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             }
             apply_tls(&mut v, tls);
             apply_transport(&mut v, transport);
+            apply_multiplex(&mut v, tls);
+            apply_bind(&mut v, bind.as_ref());
             v
         }
         Outbound::Vmess {
@@ -653,6 +677,7 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             security,
             tls,
             transport,
+            bind,
         } => {
             let mut v = json!({
                 "type": "vmess",
@@ -667,6 +692,8 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             }
             apply_tls(&mut v, tls);
             apply_transport(&mut v, transport);
+            apply_multiplex(&mut v, tls);
+            apply_bind(&mut v, bind.as_ref());
             v
         }
         Outbound::Naive { server, port, username, password, udp_over_http3 } => json!({
@@ -688,6 +715,7 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             password,
             congestion_control,
             tls,
+            bind,
         } => {
             let mut v = json!({
                 "type": "tuic",
@@ -704,6 +732,9 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             let mut tls = tls.clone();
             tls.enabled = true;
             apply_tls(&mut v, &tls);
+            // `multiplex` здесь НЕ эмитим: sing-box 1.14 отвергает это поле на
+            // TUIC (FATAL: unknown field "multiplex") — QUIC не мультиплексируется.
+            apply_bind(&mut v, bind.as_ref());
             v
         }
         // AmneziaWG идёт через собственный движок (amneziawg.exe), не через sing-box —
@@ -747,6 +778,53 @@ fn apply_tls(v: &mut Value, tls: &TlsOpts) {
     v["tls"] = t;
 }
 
+/// B6: opt-in мультиплексирование smux. Эмитится ТОЛЬКО при `mux == Some(true)`:
+/// без флага ключа `multiplex` в конфиге нет (прежнее поведение байт-в-байт).
+/// `max_connections`/`min_streams` рандомизируются на сессию (2..=6), чтобы
+/// параметры не были одинаковыми у всех пользователей UniGate.
+fn apply_multiplex(v: &mut Value, tls: &TlsOpts) {
+    if tls.mux != Some(true) {
+        return;
+    }
+    v["multiplex"] = json!({
+        "enabled": true,
+        "protocol": "smux",
+        "max_connections": rand_in_range(2, 6),
+        "min_streams": rand_in_range(2, 6),
+        "padding": true
+    });
+}
+
+/// B8: opt-in привязка к интерфейсу/IP. Оба поля необязательные; пустая строка
+/// считается «не задано». Без `bind` outbound не меняется.
+fn apply_bind(v: &mut Value, bind: Option<&BindOpts>) {
+    let Some(bind) = bind else { return };
+    if let Some(iface) = bind.bind_interface.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        v["bind_interface"] = json!(iface);
+    }
+    if let Some(addr) = bind
+        .inet4_bind_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        v["inet4_bind_address"] = json!(addr);
+    }
+}
+
+/// Xray: привязка источника задаётся `sendThrough` (только IPv4-адрес;
+/// интерфейс Xray так не пиннит — `bind_interface` там игнорируется).
+fn apply_xray_send_through(v: &mut Value, bind: Option<&BindOpts>) {
+    let Some(addr) = bind
+        .and_then(|b| b.inet4_bind_address.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    v["sendThrough"] = json!(addr);
+}
+
 /// Включает сбор статистики Xray и её HTTP-эндпоинт на `127.0.0.1:metrics_port`.
 ///
 /// Порт передаётся вызывающим (`connect()` выбирает случайный высокий порт):
@@ -767,6 +845,7 @@ pub fn xray_xhttp(outbound: &Outbound, local_port: u16) -> Result<Value, String>
     let Outbound::Vless {
         server, port, uuid, flow: None, tls,
         transport: Some(Transport::Xhttp { path, host, mode, extra }),
+        bind,
     } = outbound else {
         return Err("Ожидался профиль VLESS + TLS + XHTTP".into());
     };
@@ -796,17 +875,19 @@ pub fn xray_xhttp(outbound: &Outbound, local_port: u16) -> Result<Value, String>
     // uTLS по умолчанию chrome — иначе Go ClientHello (JA3-палево).
     tls_settings["fingerprint"] = json!(tls.fingerprint.as_deref().unwrap_or("chrome"));
     if !tls.alpn.is_empty() { tls_settings["alpn"] = json!(tls.alpn); }
+    let mut proxy = json!({
+        "protocol": "vless",
+        "settings": { "vnext": [{ "address": server, "port": port, "users": [{"id": uuid, "encryption": "none"}] }] },
+        "streamSettings": { "network": "xhttp", "security": "tls", "xhttpSettings": transport, "tlsSettings": tls_settings }
+    });
+    apply_xray_send_through(&mut proxy, bind.as_ref());
     Ok(json!({
         "log": { "loglevel": "warning", "access": "none" },
         "inbounds": [{
             "listen": "127.0.0.1", "port": local_port, "protocol": "socks",
             "settings": { "auth": "noauth", "udp": false }
         }],
-        "outbounds": [{
-            "protocol": "vless",
-            "settings": { "vnext": [{ "address": server, "port": port, "users": [{"id": uuid, "encryption": "none"}] }] },
-            "streamSettings": { "network": "xhttp", "security": "tls", "xhttpSettings": transport, "tlsSettings": tls_settings }
-        }]
+        "outbounds": [proxy]
     }))
 }
 
@@ -850,35 +931,43 @@ pub fn xray_xhttp_tun_shim(
 /// единственный внешний канал — API хранилища (свой TLS внутри).
 /// mux.cool обязателен (транспорт мультиплексирует потоки внутри одного сеанса),
 /// flow/Reality/tlsSettings не используются. tag нужен для статистики Xray.
+///
+/// B6: `concurrency` mux рандомизируется в 4..=8 на сессию (Xray по умолчанию 8) —
+/// одинаковое значение у всех пользователей UniGate само по себе отпечаток.
+/// Поле называется именно `concurrency` (проверено `xray run -test` на 26.11.9:
+/// `max_concurrency` не распознаётся и молча игнорируется).
 pub fn xray_xdrive(outbound: &Outbound, local_port: u16) -> Result<Value, String> {
-    let Outbound::Xdrive { service, remote_folder, secrets, uuid, encryption } = outbound else {
+    let Outbound::Xdrive { service, remote_folder, secrets, uuid, encryption, bind } = outbound else {
         return Err("Ожидался профиль XDRIVE".into());
     };
+    let mut proxy = json!({
+        "protocol": "vless",
+        "tag": XRAY_TRAFFIC_TAG,
+        "settings": {
+            "address": "127.0.0.1",
+            "port": 443,
+            "id": uuid,
+            "encryption": encryption
+        },
+        "mux": { "enabled": true, "concurrency": rand_in_range(4, 8) },
+        "streamSettings": {
+            "network": "xdrive",
+            "xdriveSettings": {
+                "service": service,
+                "remoteFolder": remote_folder,
+                "secrets": secrets
+            }
+        }
+    });
+    // B8: у XDRIVE нет своего сервера, но источник можно пиннить (`sendThrough`).
+    apply_xray_send_through(&mut proxy, bind.as_ref());
     Ok(json!({
         "log": { "loglevel": "warning", "access": "none" },
         "inbounds": [{
             "listen": "127.0.0.1", "port": local_port, "protocol": "socks",
             "settings": { "auth": "noauth", "udp": false }
         }],
-        "outbounds": [{
-            "protocol": "vless",
-            "tag": XRAY_TRAFFIC_TAG,
-            "settings": {
-                "address": "127.0.0.1",
-                "port": 443,
-                "id": uuid,
-                "encryption": encryption
-            },
-            "mux": { "enabled": true },
-            "streamSettings": {
-                "network": "xdrive",
-                "xdriveSettings": {
-                    "service": service,
-                    "remoteFolder": remote_folder,
-                    "secrets": secrets
-                }
-            }
-        }]
+        "outbounds": [proxy]
     }))
 }
 
@@ -1066,6 +1155,7 @@ mod tests {
             app_mode: AppMode::Only,
             only_apps: vec!["telegram.exe".into()],
             except_apps: vec![],
+            ..Routing::default()
         };
         let cfg = generate(
             &socks_profile(),
@@ -1110,6 +1200,7 @@ mod tests {
             app_mode: AppMode::Except,
             only_apps: vec![],
             except_apps: vec!["horizon-client.exe".into()],
+            ..Routing::default()
         };
         let cfg = generate(
             &socks_profile(),
@@ -1165,6 +1256,7 @@ mod tests {
             app_mode: AppMode::Only,
             only_apps: vec!["telegram.exe".into()],
             except_apps: vec![],
+            ..Routing::default()
         };
         let cfg = generate(
             &socks_profile(),
@@ -1486,7 +1578,7 @@ mod tests {
     #[test]
     fn xdrive_proxy_config_shape() {
         let o = Outbound::Xdrive { service:"google-drive".into(), remote_folder:"F1".into(),
-            secrets:vec!["a".into(),"b".into(),"c".into()], uuid:"U1".into(), encryption:"ENC1".into() };
+            secrets:vec!["a".into(),"b".into(),"c".into()], uuid:"U1".into(), encryption:"ENC1".into(), bind: None };
         let c = xray_xdrive(&o, 2080).unwrap();
         assert_eq!(c["inbounds"][0]["protocol"], "socks");
         assert_eq!(c["inbounds"][0]["port"], 2080);
@@ -1497,6 +1589,10 @@ mod tests {
         assert_eq!(ob["settings"]["id"], "U1");
         assert_eq!(ob["settings"]["encryption"], "ENC1"); // VLESS Encryption обязателен
         assert_eq!(ob["mux"]["enabled"], true);            // mux.cool обязателен
+        // B6: concurrency рандомизируется в 4..=8 (не дефолтные 8 у всех).
+        let conc = ob["mux"]["concurrency"].as_u64().expect("mux.concurrency");
+        assert!((4..=8).contains(&conc), "concurrency вне диапазона: {conc}");
+        assert!(ob["mux"].get("max_concurrency").is_none());
         assert_eq!(ob["streamSettings"]["network"], "xdrive");
         assert_eq!(ob["streamSettings"]["xdriveSettings"]["service"], "google-drive");
         assert_eq!(ob["streamSettings"]["xdriveSettings"]["remoteFolder"], "F1");
@@ -1505,7 +1601,7 @@ mod tests {
     #[test]
     fn xdrive_tun_shim_auth() {
         let o = Outbound::Xdrive { service:"google-drive".into(), remote_folder:"F1".into(),
-            secrets:vec!["a".into(),"b".into(),"c".into()], uuid:"U1".into(), encryption:"ENC1".into() };
+            secrets:vec!["a".into(),"b".into(),"c".into()], uuid:"U1".into(), encryption:"ENC1".into(), bind: None };
         let c = xray_xdrive_tun_shim(&o, 2081, "PASS").unwrap();
         assert_eq!(c["inbounds"][0]["settings"]["auth"], "password");
         assert_eq!(c["inbounds"][0]["settings"]["accounts"][0]["user"], "unigate");
@@ -1631,6 +1727,7 @@ mod tests {
                 mode: Some("auto".into()),
                 extra: None,
             }),
+            bind: None,
         }
     }
 
@@ -1731,5 +1828,237 @@ mod tests {
         let xhttp = &cfg["outbounds"][0]["streamSettings"]["xhttpSettings"];
         assert_eq!(xhttp["extra"]["xPaddingBytes"], "100-1000");
         assert_eq!(xhttp["extra"]["downloadSettings"]["address"], "dl.example");
+    }
+
+    fn vless_profile(mux: Option<bool>, bind: Option<BindOpts>) -> Profile {
+        Profile {
+            id: "v".into(),
+            name: "v".into(),
+            outbound: Outbound::Vless {
+                server: "1.2.3.4".into(),
+                port: 443,
+                uuid: "uuid".into(),
+                flow: None,
+                tls: TlsOpts { enabled: true, mux, ..TlsOpts::default() },
+                transport: None,
+                bind,
+            },
+            subscription_id: None,
+        }
+    }
+
+    /// B6: `multiplex` появляется ровно при `mux == Some(true)`, параметры
+    /// рандомизированы в 2..=6; без флага (None/false) ключа в конфиге нет.
+    #[test]
+    fn multiplex_emitted_only_when_opted_in() {
+        for mux in [None, Some(false)] {
+            let cfg = generate(
+                &vless_profile(mux, None),
+                Mode::Proxy,
+                2080,
+                &Routing::default(),
+                None,
+                &[],
+                false,
+                TunStack::Gvisor,
+            );
+            assert!(cfg["outbounds"][0].get("multiplex").is_none(), "mux={mux:?}");
+            assert!(!serde_json::to_string(&cfg).unwrap().contains("multiplex"));
+        }
+
+        let cfg = generate(
+            &vless_profile(Some(true), None),
+            Mode::Proxy,
+            2080,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+        );
+        let m = &cfg["outbounds"][0]["multiplex"];
+        assert_eq!(m["enabled"], true);
+        assert_eq!(m["protocol"], "smux");
+        assert_eq!(m["padding"], true);
+        for key in ["max_connections", "min_streams"] {
+            let n = m[key].as_u64().unwrap_or_else(|| panic!("нет {key}"));
+            assert!((2..=6).contains(&n), "{key}={n} вне 2..=6");
+        }
+    }
+
+    /// B6: TUIC (QUIC) не принимает `multiplex` в sing-box 1.14 — не эмитим,
+    /// иначе ядро падает `unknown field "multiplex"`.
+    #[test]
+    fn multiplex_not_emitted_for_tuic() {
+        let profile = Profile {
+            id: "t".into(),
+            name: "t".into(),
+            outbound: Outbound::Tuic {
+                server: "1.2.3.4".into(),
+                port: 443,
+                uuid: "uuid".into(),
+                password: "pw".into(),
+                congestion_control: None,
+                tls: TlsOpts { enabled: true, mux: Some(true), ..TlsOpts::default() },
+                bind: None,
+            },
+            subscription_id: None,
+        };
+        let cfg = generate(&profile, Mode::Proxy, 2080, &Routing::default(), None, &[], false, TunStack::Gvisor);
+        assert!(cfg["outbounds"][0].get("multiplex").is_none());
+    }
+
+    /// B8: привязка эмитится только когда задана (и только непустые поля).
+    #[test]
+    fn bind_emitted_only_when_set() {
+        let cfg = generate(
+            &vless_profile(None, None),
+            Mode::Proxy,
+            2080,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+        );
+        let ob = &cfg["outbounds"][0];
+        assert!(ob.get("bind_interface").is_none());
+        assert!(ob.get("inet4_bind_address").is_none());
+
+        let bind = BindOpts {
+            bind_interface: Some("Ethernet".into()),
+            inet4_bind_address: Some("192.168.1.50".into()),
+        };
+        let cfg = generate(
+            &vless_profile(None, Some(bind)),
+            Mode::Proxy,
+            2080,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+        );
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["bind_interface"], "Ethernet");
+        assert_eq!(ob["inet4_bind_address"], "192.168.1.50");
+
+        // Пустые строки = «не задано» (UI может прислать пустые поля).
+        let empty = BindOpts {
+            bind_interface: Some("  ".into()),
+            inet4_bind_address: Some(String::new()),
+        };
+        let cfg = generate(
+            &vless_profile(None, Some(empty)),
+            Mode::Proxy,
+            2080,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+        );
+        assert!(cfg["outbounds"][0].get("bind_interface").is_none());
+        assert!(cfg["outbounds"][0].get("inet4_bind_address").is_none());
+    }
+
+    /// B8: Xray-ветки получают `sendThrough` из `inet4_bind_address`.
+    #[test]
+    fn xray_send_through_only_when_set() {
+        let mut xhttp = xhttp_outbound();
+        if let Outbound::Vless { bind, .. } = &mut xhttp {
+            *bind = Some(BindOpts {
+                bind_interface: Some("Ethernet".into()),
+                inet4_bind_address: Some("192.168.1.50".into()),
+            });
+        }
+        let cfg = xray_xhttp(&xhttp, 2080).unwrap();
+        assert_eq!(cfg["outbounds"][0]["sendThrough"], "192.168.1.50");
+        let cfg = xray_xhttp(&xhttp_outbound(), 2080).unwrap();
+        assert!(cfg["outbounds"][0].get("sendThrough").is_none());
+
+        let xdrive = Outbound::Xdrive {
+            service: "google-drive".into(),
+            remote_folder: "F1".into(),
+            secrets: vec!["a".into(), "b".into(), "c".into()],
+            uuid: "U1".into(),
+            encryption: "ENC1".into(),
+            bind: Some(BindOpts {
+                bind_interface: None,
+                inet4_bind_address: Some("192.168.1.50".into()),
+            }),
+        };
+        let cfg = xray_xdrive(&xdrive, 2080).unwrap();
+        assert_eq!(cfg["outbounds"][0]["sendThrough"], "192.168.1.50");
+    }
+
+    /// Схемная проверка РЕАЛЬНЫМИ ядрами (как `generated_proxy_config_passes_singbox_check`):
+    /// VLESS с multiplex+padding+bind валиден для sing-box, XDRIVE с рандомизированным
+    /// mux.cool и sendThrough — для Xray. Запускается вручную: бинарники в git не хранятся.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "требует sing-box/xray в src-tauri/binaries (fetch-singbox.ps1)"]
+    fn optional_mux_and_bind_pass_core_checks() {
+        let bin = |name: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("binaries")
+                .join(name)
+        };
+        let sbox = bin("sing-box-x86_64-pc-windows-msvc.exe");
+        let xray = bin("xray-x86_64-pc-windows-msvc.exe");
+        assert!(sbox.exists(), "нет sing-box: {}", sbox.display());
+        assert!(xray.exists(), "нет xray: {}", xray.display());
+
+        let bind = BindOpts {
+            bind_interface: Some("Ethernet".into()),
+            inet4_bind_address: Some("192.168.1.50".into()),
+        };
+        let cfg = generate(
+            &vless_profile(Some(true), Some(bind.clone())),
+            Mode::Proxy,
+            2080,
+            &Routing::default(),
+            None,
+            &[],
+            false,
+            TunStack::Gvisor,
+        );
+        let path = std::env::temp_dir().join("unigate-mux-bind.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let out = std::process::Command::new(&sbox)
+            .arg("check")
+            .arg("-c")
+            .arg(&path)
+            .output()
+            .expect("запуск sing-box check");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "sing-box check failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let xdrive = Outbound::Xdrive {
+            service: "google-drive".into(),
+            remote_folder: "F1".into(),
+            secrets: vec!["a".into(), "b".into(), "c".into()],
+            uuid: "U1".into(),
+            encryption: "mlkem768x25519plus.native.0rtt.uUWqToWX_-DkXcgJtdmcmPwIr_BzVGQJPtASZ92Ku1I".into(),
+            bind: Some(bind),
+        };
+        let cfg = xray_xdrive(&xdrive, 2080).unwrap();
+        let path = std::env::temp_dir().join("unigate-xdrive-mux-bind.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let out = std::process::Command::new(&xray)
+            .args(["run", "-test", "-c"])
+            .arg(&path)
+            .output()
+            .expect("запуск xray run -test");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "xray run -test failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

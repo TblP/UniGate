@@ -54,9 +54,19 @@ function hasAuth(o: Outbound): boolean {
   }
 }
 
-/** Протоколы, которые умеет ручная форма (остальные — только импорт). */
+/** Протоколы, которые умеет редактировать форма: socks/http/hysteria2 — целиком,
+ *  импортированные TLS-протоколы — только TLS-секцию (SNI/отпечаток/insecure) и
+ *  необязательную привязку к интерфейсу (B4/B8). Остальные — только импорт. */
 function isFormEditable(o: Outbound): boolean {
-  return o.type === "socks" || o.type === "http" || o.type === "hysteria2";
+  return (
+    o.type === "socks" ||
+    o.type === "http" ||
+    o.type === "hysteria2" ||
+    o.type === "trojan" ||
+    o.type === "vless" ||
+    o.type === "vmess" ||
+    o.type === "tuic"
+  );
 }
 
 type ShareFormat = "link" | "json";

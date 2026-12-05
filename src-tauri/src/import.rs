@@ -4,7 +4,7 @@
 //! `tuic://`, `ss://`, `vmess://`, `xdrive://`, а также JSON sing-box (одиночный
 //! outbound или полный конфиг с `outbounds`) и полный Xray JSON (XHTTP/XDRIVE).
 
-use crate::models::{Outbound, TlsOpts, Transport};
+use crate::models::{BindOpts, Outbound, TlsOpts, Transport};
 use base64::{engine::general_purpose, Engine};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -117,6 +117,7 @@ fn parse_vless(url: &Url) -> Result<(String, Outbound), String> {
             flow: p.get("flow").cloned().filter(non_empty),
             tls: build_tls(&p, true),
             transport,
+            bind: None,
         },
     ))
 }
@@ -135,6 +136,7 @@ fn parse_trojan(url: &Url) -> Result<(String, Outbound), String> {
             password,
             tls: build_tls(&p, true),
             transport: build_transport(&p),
+            bind: None,
         },
     ))
 }
@@ -174,6 +176,7 @@ fn parse_tuic(url: &Url) -> Result<(String, Outbound), String> {
                 .cloned()
                 .filter(non_empty),
             tls: build_tls(&p, true),
+            bind: None,
         },
     ))
 }
@@ -272,6 +275,7 @@ fn parse_vmess(rest: &str) -> Result<(String, Outbound), String> {
             security,
             tls,
             transport,
+            bind: None,
         },
     ))
 }
@@ -394,6 +398,7 @@ fn xdrive_outbound(
         secrets,
         uuid,
         encryption: encryption.to_string(),
+        bind: None,
     })
 }
 
@@ -551,6 +556,7 @@ fn xray_to_outbound(xray: &Value) -> Result<Outbound, String> {
                 flow: xopt(user, "flow"),
                 tls,
                 transport,
+                bind: None,
             })
         }
         "vmess" => {
@@ -565,6 +571,7 @@ fn xray_to_outbound(xray: &Value) -> Result<Outbound, String> {
                 security: xopt(user, "security"),
                 tls,
                 transport,
+                bind: None,
             })
         }
         "trojan" => {
@@ -576,6 +583,7 @@ fn xray_to_outbound(xray: &Value) -> Result<Outbound, String> {
                 password: xstr(srv, "password"),
                 tls,
                 transport,
+                bind: None,
             })
         }
         "shadowsocks" => {
@@ -848,40 +856,90 @@ fn outbound_from_singbox(o: &Value) -> Result<Outbound, String> {
             method: req_str(o, "method"),
             password: req_str(o, "password"),
         }),
-        "trojan" => Ok(Outbound::Trojan {
-            server,
-            port,
-            password: req_str(o, "password"),
-            tls: tls_from_singbox(o.get("tls")),
-            transport: transport_from_singbox(o.get("transport")),
-        }),
-        "vless" => Ok(Outbound::Vless {
-            server,
-            port,
-            uuid: req_str(o, "uuid"),
-            flow: opt("flow"),
-            tls: tls_from_singbox(o.get("tls")),
-            transport: transport_from_singbox(o.get("transport")),
-        }),
-        "vmess" => Ok(Outbound::Vmess {
-            server,
-            port,
-            uuid: req_str(o, "uuid"),
-            alter_id: o.get("alter_id").and_then(Value::as_u64).unwrap_or(0) as u32,
-            security: opt("security"),
-            tls: tls_from_singbox(o.get("tls")),
-            transport: transport_from_singbox(o.get("transport")),
-        }),
-        "tuic" => Ok(Outbound::Tuic {
-            server,
-            port,
-            uuid: req_str(o, "uuid"),
-            password: req_str(o, "password"),
-            congestion_control: opt("congestion_control"),
-            tls: tls_from_singbox(o.get("tls")),
-        }),
+        "trojan" => {
+            let mut tls = tls_from_singbox(o.get("tls"));
+            tls.mux = mux_from_singbox(o);
+            Ok(Outbound::Trojan {
+                server,
+                port,
+                password: req_str(o, "password"),
+                tls,
+                transport: transport_from_singbox(o.get("transport")),
+                bind: bind_from_singbox(o),
+            })
+        }
+        "vless" => {
+            let mut tls = tls_from_singbox(o.get("tls"));
+            tls.mux = mux_from_singbox(o);
+            Ok(Outbound::Vless {
+                server,
+                port,
+                uuid: req_str(o, "uuid"),
+                flow: opt("flow"),
+                tls,
+                transport: transport_from_singbox(o.get("transport")),
+                bind: bind_from_singbox(o),
+            })
+        }
+        "vmess" => {
+            let mut tls = tls_from_singbox(o.get("tls"));
+            tls.mux = mux_from_singbox(o);
+            Ok(Outbound::Vmess {
+                server,
+                port,
+                uuid: req_str(o, "uuid"),
+                alter_id: o.get("alter_id").and_then(Value::as_u64).unwrap_or(0) as u32,
+                security: opt("security"),
+                tls,
+                transport: transport_from_singbox(o.get("transport")),
+                bind: bind_from_singbox(o),
+            })
+        }
+        "tuic" => {
+            let mut tls = tls_from_singbox(o.get("tls"));
+            // TUIC `multiplex` не поддерживает (см. config::apply_multiplex) —
+            // игнорируем поле, чтобы профиль не тянул за собой невалидный конфиг.
+            tls.mux = None;
+            Ok(Outbound::Tuic {
+                server,
+                port,
+                uuid: req_str(o, "uuid"),
+                password: req_str(o, "password"),
+                congestion_control: opt("congestion_control"),
+                tls,
+                bind: bind_from_singbox(o),
+            })
+        }
         other => Err(format!("тип outbound «{other}» пока не поддерживается")),
     }
+}
+
+/// `multiplex` (sing-box) → `TlsOpts.mux`. Нет поля → `None` (поведение прежнее).
+fn mux_from_singbox(o: &Value) -> Option<bool> {
+    o.get("multiplex")
+        .and_then(|m| m.get("enabled"))
+        .and_then(Value::as_bool)
+}
+
+/// `bind_interface`/`inet4_bind_address` (sing-box) → `BindOpts`. Нет полей → `None`.
+fn bind_from_singbox(o: &Value) -> Option<BindOpts> {
+    let bind_interface = o
+        .get("bind_interface")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .filter(non_empty);
+    let inet4_bind_address = o
+        .get("inet4_bind_address")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .filter(non_empty);
+    if bind_interface.is_none() && inet4_bind_address.is_none() {
+        return None;
+    }
+    Some(BindOpts {
+        bind_interface,
+        inet4_bind_address,
+    })
 }
 
 fn tls_from_singbox(t: Option<&Value>) -> TlsOpts {
@@ -944,6 +1002,7 @@ fn build_tls(p: &Params, default_enabled: bool) -> TlsOpts {
         fingerprint: p.get("fp").cloned().filter(non_empty),
         reality_short_id: p.get("sid").cloned().filter(non_empty),
         reality_public_key,
+        mux: None,
     }
 }
 
@@ -1071,7 +1130,7 @@ mod tests {
         let (name, ob) = parse(link).unwrap();
         assert_eq!(name, "myvless");
         match ob {
-            Outbound::Vless { server, port, uuid, flow, tls, transport } => {
+            Outbound::Vless { server, port, uuid, flow, tls, transport, .. } => {
                 assert_eq!((server.as_str(), port), ("1.2.3.4", 443));
                 assert_eq!(uuid, "11111111-1111-1111-1111-111111111111");
                 assert_eq!(flow.as_deref(), Some("xtls-rprx-vision"));
@@ -1249,7 +1308,7 @@ mod tests {
                 "secrets":["cid","csec","rt"],"id":"U1","enc": VALID_ENC}).to_string());
         let (name, o) = parse(&link).unwrap();
         assert_eq!(name, "FR Drive");
-        match o { Outbound::Xdrive{service,remote_folder,secrets,uuid,encryption} => {
+        match o { Outbound::Xdrive{service,remote_folder,secrets,uuid,encryption,..} => {
             assert_eq!(service,"google-drive"); assert_eq!(remote_folder,"F1");
             assert_eq!(secrets, vec!["cid","csec","rt"]); assert_eq!(uuid,"U1"); assert_eq!(encryption, VALID_ENC);
         } _ => panic!("expected Xdrive") }

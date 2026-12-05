@@ -57,6 +57,18 @@ export function RoutingPanel() {
     }
   };
 
+  // B5: пути, которые резолвят DNS вне туннеля (plaintext к провайдеру).
+  // Считаем только фактически действующие: strict отключает RU-обход и split
+  // по приложениям, а vpnCompatibility существует лишь поверх обхода LAN.
+  const plainDnsPaths: string[] = [];
+  if (!routing.strict && routing.bypassRu) plainDnsPaths.push(t("routing.plainDnsRu"));
+  if (!routing.strict && routing.appMode === "only" && routing.onlyApps.length > 0)
+    plainDnsPaths.push(t("routing.plainDnsApps"));
+  if (isWindows && routing.bypassLan && routing.vpnCompatibility)
+    plainDnsPaths.push(t("routing.plainDnsVpn"));
+  const showPlainDnsWarning =
+    routing.encryptedDnsOnly && plainDnsPaths.length > 0;
+
   return (
     <section className="core-card">
       <h2>{t("routing.title")}</h2>
@@ -74,6 +86,21 @@ export function RoutingPanel() {
           {t("routing.strict")}
         </label>
         <p className="hint">{t("routing.strictHint")}</p>
+
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={routing.encryptedDnsOnly}
+            onChange={(e) => patch({ encryptedDnsOnly: e.target.checked })}
+          />
+          {t("routing.encryptedDnsOnly")}
+        </label>
+        <p className="hint">{t("routing.encryptedDnsOnlyHint")}</p>
+        {showPlainDnsWarning && (
+          <p className="warn">
+            {t("routing.plainDnsWarning", { paths: plainDnsPaths.join(", ") })}
+          </p>
+        )}
 
         <label className="checkbox">
           <input

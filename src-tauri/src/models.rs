@@ -32,6 +32,28 @@ pub struct TlsOpts {
     pub reality_public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reality_short_id: Option<String>,
+    /// Мультиплексирование (smux) — opt-in. `None`/`false` (по умолчанию) =>
+    /// ключа `multiplex` в конфиге нет, поведение прежнее.
+    /// Поддерживается sing-box только для TCP-протоколов (Trojan/VLESS/VMess);
+    /// TUIC (QUIC) `multiplex` не принимает — см. `config::apply_multiplex`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mux: Option<bool>,
+}
+
+/// Необязательная привязка исходящих соединений к интерфейсу/адресу (B8).
+///
+/// opt-in: `None` => в конфиг ничего не эмитится. Локальная настройка профиля
+/// (не часть share-ссылки): привязка к Wi-Fi-интерфейсу ломается при переходе
+/// на LTE, поэтому по умолчанию выключена.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BindOpts {
+    /// Имя интерфейса ОС (`bind_interface` в sing-box).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_interface: Option<String>,
+    /// Исходный IPv4-адрес (`inet4_bind_address` в sing-box, `sendThrough` в Xray).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inet4_bind_address: Option<String>,
 }
 
 /// Транспорт. Отсутствие (None у outbound) = обычный TCP.
@@ -110,6 +132,9 @@ pub enum Outbound {
         tls: TlsOpts,
         #[serde(skip_serializing_if = "Option::is_none")]
         transport: Option<Transport>,
+        /// Привязка к интерфейсу/IP (opt-in, B8): `None` => не эмитится.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<BindOpts>,
     },
     Vless {
         server: String,
@@ -122,6 +147,9 @@ pub enum Outbound {
         tls: TlsOpts,
         #[serde(skip_serializing_if = "Option::is_none")]
         transport: Option<Transport>,
+        /// Привязка к интерфейсу/IP (opt-in, B8): `None` => не эмитится.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<BindOpts>,
     },
     Vmess {
         server: String,
@@ -136,6 +164,9 @@ pub enum Outbound {
         tls: TlsOpts,
         #[serde(skip_serializing_if = "Option::is_none")]
         transport: Option<Transport>,
+        /// Привязка к интерфейсу/IP (opt-in, B8): `None` => не эмитится.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<BindOpts>,
     },
     Naive {
         server: String,
@@ -157,6 +188,9 @@ pub enum Outbound {
         congestion_control: Option<String>,
         #[serde(default)]
         tls: TlsOpts,
+        /// Привязка к интерфейсу/IP (opt-in, B8): `None` => не эмитится.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<BindOpts>,
     },
     /// AmneziaWG — обрабатывается отдельным движком (amneziawg.exe), НЕ sing-box.
     /// `config` — готовый `.conf` (формат wg-quick + Jc/Jmin/S/H/I).
@@ -179,6 +213,10 @@ pub enum Outbound {
         uuid: String,
         /// Параметры шифрования Xray (напр. "mlkem768x25519plus.native.0rtt...").
         encryption: String,
+        /// Привязка к интерфейсу/IP (opt-in, B8): `None` => не эмитится.
+        /// В Xray используется только `inet4_bind_address` (`sendThrough`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<BindOpts>,
     },
 }
 
@@ -205,6 +243,7 @@ impl Outbound {
 ///
 /// Вызывается из `import_profile` и `connect()` (desktop и Android).
 pub fn validate_tls(outbound: &Outbound) -> Result<(), String> {
+    validate_bind(outbound)?;
     let tls = match outbound {
         Outbound::Trojan { tls, .. }
         | Outbound::Vless { tls, .. }
@@ -234,6 +273,33 @@ pub fn validate_tls(outbound: &Outbound) -> Result<(), String> {
         return Err(format!(
             "Reality SNI «{sni}» не может быть IP-адресом — нужен домен маскировки"
         ));
+    }
+    Ok(())
+}
+
+/// B8: опечатка в `inet4_bind_address` роняет ядро при старте («unable to parse
+/// IP»), поэтому валидируем IPv4-адрес при сохранении/подключении. Пустое поле —
+/// «не задано». Имя интерфейса не проверяем (на Windows оно локализовано).
+fn validate_bind(outbound: &Outbound) -> Result<(), String> {
+    let bind = match outbound {
+        Outbound::Trojan { bind, .. }
+        | Outbound::Vless { bind, .. }
+        | Outbound::Vmess { bind, .. }
+        | Outbound::Tuic { bind, .. }
+        | Outbound::Xdrive { bind, .. } => bind,
+        _ => return Ok(()),
+    };
+    if let Some(addr) = bind
+        .as_ref()
+        .and_then(|b| b.inet4_bind_address.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if addr.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(format!(
+                "Привязка к IP «{addr}» некорректна — нужен IPv4-адрес (например 192.168.1.50)"
+            ));
+        }
     }
     Ok(())
 }
@@ -343,7 +409,7 @@ pub enum AppMode {
 
 /// Настройки маршрутизации (split-tunneling). Действуют в TUN-режиме, для
 /// sing-box-протоколов (не AmneziaWG).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Routing {
     /// LAN (приватные IP) — напрямую, мимо туннеля.
@@ -370,6 +436,27 @@ pub struct Routing {
     /// Приложения, идущие напрямую (режим Except).
     #[serde(default)]
     pub except_apps: Vec<String>,
+    /// B5: предпочтение «только зашифрованный DNS» (по умолчанию включено).
+    /// Информационный флаг: НЕ меняет DNS-механизм `generate_tun`. Нужен, чтобы
+    /// UI предупреждал, когда выбранные обходы (RU / per-app Only / совместимость
+    /// с другим VPN) резолвят DNS вне туннеля. Старые настройки без поля → true.
+    #[serde(default = "default_true")]
+    pub encrypted_dns_only: bool,
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        Self {
+            bypass_lan: false,
+            vpn_compatibility: false,
+            bypass_ru: false,
+            strict: false,
+            app_mode: AppMode::default(),
+            only_apps: Vec::new(),
+            except_apps: Vec::new(),
+            encrypted_dns_only: true,
+        }
+    }
 }
 
 /// Пользовательские настройки приложения. Персистятся на диск.
@@ -442,6 +529,7 @@ mod tests {
             secrets: vec!["cid".into(), "csec".into(), "rt".into()],
             uuid: "d2ba22ac-bcb9-46db-946e-ea777bffea7d".into(),
             encryption: "mlkem768x25519plus.native.0rtt.AAAA".into(),
+            bind: None,
         };
         let j = serde_json::to_value(&o).unwrap();
         assert_eq!(j["type"], "xdrive");
@@ -468,6 +556,7 @@ mod tests {
                 ..TlsOpts::default()
             },
             transport: None,
+            bind: None,
         }
     }
 
@@ -494,7 +583,95 @@ mod tests {
             flow: None,
             tls: TlsOpts { enabled: true, ..TlsOpts::default() },
             transport: None,
+            bind: None,
         };
         assert!(validate_tls(&plain).is_ok());
+    }
+
+    /// B5: старые настройки (без поля) получают `true`, явный `false` сохраняется.
+    #[test]
+    fn encrypted_dns_only_serde_default_true() {
+        let old: Routing = serde_json::from_value(serde_json::json!({
+            "bypassLan": true,
+            "bypassRu": true,
+            "appMode": "off",
+            "onlyApps": [],
+            "exceptApps": []
+        }))
+        .unwrap();
+        assert!(old.encrypted_dns_only);
+        assert!(Routing::default().encrypted_dns_only);
+
+        let off: Routing = serde_json::from_value(serde_json::json!({
+            "encryptedDnsOnly": false
+        }))
+        .unwrap();
+        assert!(!off.encrypted_dns_only);
+
+        // camelCase в JSON, флаг переживает round-trip.
+        let j = serde_json::to_value(Routing::default()).unwrap();
+        assert_eq!(j["encryptedDnsOnly"], true);
+        assert_eq!(
+            serde_json::from_value::<Routing>(j).unwrap(),
+            Routing::default()
+        );
+    }
+
+    /// B8: `bind` — opt-in, старые профили без поля десериализуются как `None`
+    /// (в JSON его нет), а заданный — round-trip'ится.
+    #[test]
+    fn bind_is_optional_and_roundtrips() {
+        let old: Outbound = serde_json::from_value(serde_json::json!({
+            "type": "vless",
+            "server": "1.2.3.4",
+            "port": 443,
+            "uuid": "u",
+            "tls": { "enabled": true }
+        }))
+        .unwrap();
+        assert!(matches!(old, Outbound::Vless { bind: None, .. }));
+
+        let o = Outbound::Vless {
+            server: "1.2.3.4".into(),
+            port: 443,
+            uuid: "u".into(),
+            flow: None,
+            tls: TlsOpts::default(),
+            transport: None,
+            bind: Some(BindOpts {
+                bind_interface: Some("Ethernet".into()),
+                inet4_bind_address: Some("192.168.1.50".into()),
+            }),
+        };
+        let j = serde_json::to_value(&o).unwrap();
+        assert_eq!(j["bind"]["bindInterface"], "Ethernet");
+        assert_eq!(j["bind"]["inet4BindAddress"], "192.168.1.50");
+        assert_eq!(serde_json::from_value::<Outbound>(j).unwrap(), o);
+
+        // mux по умолчанию не сериализуется.
+        let tls = TlsOpts::default();
+        let j = serde_json::to_value(&tls).unwrap();
+        assert!(j.get("mux").is_none());
+    }
+
+    #[test]
+    fn rejects_bad_bind_ip() {
+        let mk = |ip: &str| Outbound::Vless {
+            server: "1.2.3.4".into(),
+            port: 443,
+            uuid: "u".into(),
+            flow: None,
+            tls: TlsOpts::default(),
+            transport: None,
+            bind: Some(BindOpts {
+                bind_interface: None,
+                inet4_bind_address: Some(ip.into()),
+            }),
+        };
+        assert!(validate_tls(&mk("999.1.1.1")).is_err());
+        assert!(validate_tls(&mk("not-an-ip")).is_err());
+        assert!(validate_tls(&mk("192.168.1.5")).is_ok());
+        // пустое поле = «не задано», не ошибка
+        assert!(validate_tls(&mk("")).is_ok());
     }
 }

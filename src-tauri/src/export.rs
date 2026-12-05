@@ -210,6 +210,7 @@ pub fn to_share(name: &str, outbound: &Outbound) -> String {
             password,
             tls,
             transport,
+            ..
         } => {
             let mut q = tls_query(tls, "tls");
             q.extend(transport_query(transport));
@@ -227,6 +228,7 @@ pub fn to_share(name: &str, outbound: &Outbound) -> String {
             flow,
             tls,
             transport,
+            ..
         } => {
             let mut q: Vec<(&str, String)> = vec![("encryption", "none".into())];
             if let Some(f) = flow {
@@ -251,6 +253,7 @@ pub fn to_share(name: &str, outbound: &Outbound) -> String {
             password,
             congestion_control,
             tls,
+            ..
         } => {
             let mut q = tls_query(tls, "tls");
             if let Some(cc) = congestion_control {
@@ -305,6 +308,7 @@ pub fn to_share(name: &str, outbound: &Outbound) -> String {
             security,
             tls,
             transport,
+            ..
         } => {
             let (net, host, path) = match transport {
                 None => ("tcp", String::new(), String::new()),
@@ -359,6 +363,7 @@ pub fn to_share(name: &str, outbound: &Outbound) -> String {
             secrets,
             uuid,
             encryption,
+            ..
         } => {
             let descriptor = serde_json::json!({
                 "v": 1, "ps": name, "service": service, "folder": remote_folder,
@@ -478,11 +483,13 @@ mod tests {
                     fingerprint: Some("chrome".into()),
                     reality_public_key: Some("PUBKEY".into()),
                     reality_short_id: Some("ab12".into()),
+                    mux: None,
                 },
                 transport: Some(Transport::Ws {
                     path: Some("/p".into()),
                     host: Some("h.example".into()),
                 }),
+                bind: None,
             },
         );
     }
@@ -510,6 +517,7 @@ mod tests {
                     ..Default::default()
                 },
                 transport: None,
+                bind: None,
             },
         );
         roundtrip(
@@ -525,6 +533,7 @@ mod tests {
                     sni: Some("ex.com".into()),
                     ..Default::default()
                 },
+                bind: None,
             },
         );
     }
@@ -548,6 +557,7 @@ mod tests {
                     path: Some("/p".into()),
                     host: Some("host.com".into()),
                 }),
+                bind: None,
             },
         );
     }
@@ -572,7 +582,7 @@ mod tests {
     #[test]
     fn xdrive_share_roundtrip() {
         let o = Outbound::Xdrive{service:"google-drive".into(),remote_folder:"F1".into(),
-            secrets:vec!["cid".into(),"csec".into(),"rt".into()],uuid:"U1".into(),encryption:"mlkem768x25519plus.native.0rtt.uUWqToWX_-DkXcgJtdmcmPwIr_BzVGQJPtASZ92Ku1I".into()};
+            secrets:vec!["cid".into(),"csec".into(),"rt".into()],uuid:"U1".into(),encryption:"mlkem768x25519plus.native.0rtt.uUWqToWX_-DkXcgJtdmcmPwIr_BzVGQJPtASZ92Ku1I".into(),bind:None};
         let link = to_share("FR Drive", &o);
         assert!(link.starts_with("xdrive://"));
         let (name, back) = crate::import::parse(&link).unwrap();
@@ -592,6 +602,7 @@ mod tests {
             secrets: vec!["cid".into(), "csec".into(), "rt".into()],
             uuid: "U1".into(),
             encryption: "mlkem768x25519plus.native.0rtt.uUWqToWX_-DkXcgJtdmcmPwIr_BzVGQJPtASZ92Ku1I".into(),
+            bind: None,
         };
         roundtrip("FR Drive 🚀", outbound);
     }

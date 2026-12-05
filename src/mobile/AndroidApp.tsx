@@ -83,6 +83,7 @@ const PREVIEW_SETTINGS: Settings = {
     appMode: "off",
     onlyApps: [],
     exceptApps: [],
+    encryptedDnsOnly: true,
   },
   minimizeToTray: false,
   adminLaunch: false,
