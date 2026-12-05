@@ -1,45 +1,49 @@
-# UniGate 1.3.0 — полный туннель, защита от IPv6-утечек, случайные локальные порты
+# UniGate 1.3.1 — настройка TLS в UI, предупреждение о DNS, мультиплексирование и привязка к интерфейсу
 
 ## Что нового
 
-### Полный туннель без клиентского split
-- Новый переключатель **«Весь трафик через туннель (без клиентского split)»** (Маршрутизация). Когда включён — весь трафик клиента идёт в VPN, а обход RU и разбивка по приложениям отключаются. Это убирает отпечаток «один пользователь с двумя IP» (браузер через VPN + RU-приложение напрямую) — один из признаков VPN для цензора.
-- LAN (RFC1918 / 100.64/10 / 169.254/16) остаётся **нативной**, чтобы не ломались роутеры, принтеры и RDP. Деление RU/по-приложениям, если нужно, лучше делать на сервере (каскад), а не на клиенте.
+### Правка TLS-параметров в форме
+- Для импортированных профилей **VLESS / Trojan / VMess / TUIC** теперь можно менять **SNI, TLS-отпечаток (uTLS)** и флаг `insecure` прямо в интерфейсе — без переимпорта. Полезно, чтобы починить домен маскировки Reality (SNI) или отпечаток.
+- Остальные поля профиля (транспорт, Reality-ключи, flow, XHTTP path и т.п.) сохраняются без изменений.
 
-### IPv6 без утечек (Windows и Android)
-- В режиме TUN IPv6 теперь **захватывается в туннель**, а «остаточный» IPv6 отбрасывается правилом `::/0 → reject` (оно идёт последним, чтобы не задеть LAN-IPv6 и анти-петлю шимов). Раньше на IPv6-сетях часть трафика могла уходить мимо VPN.
-- Захват включается только при **реальном IPv6-маршруте** (на Windows — по `route print -6`); на IPv4-only сети поведение прежнее. macOS, как и раньше, тоннелирует IPv6.
+### Предупреждение о DNS вне туннеля
+- Новый флаг **«DNS только через шифрованный канал»** (по умолчанию включён) и предупреждение в «Маршрутизации», когда DNS уходит мимо туннеля: при обходе RU, режиме «только выбранные приложения» или совместимости с другим VPN (OpenVPN). Сам механизм DNS не меняется — это информирование о компромиссе.
 
-### Случайные локальные порты
-- Локальные порты (system-proxy/mixed, Clash API, шимы) теперь выбираются **случайно на каждое подключение** (диапазон 20000–60000) вместо фиксированных 2080/9090/2081/2082. Сторонний процесс на той же машине больше не может рассчитывать на известный порт.
-- «Залипший» системный прокси после краха снимается при следующем старте: по сохранённому порту сессии, а если файла нет — по loopback-эвристике (снимаем только прокси на 127.0.0.1, чужие не трогаем).
+### Мультиплексирование (по желанию)
+- Опция **мультиплексирования (smux)** для Trojan/VLESS/VMess: несколько логических потоков в одном соединении, со **случайными** `max_connections`/`min_streams` и паддингом (чтобы параметры не были одинаковыми у всех). По умолчанию выключено.
+- У XDRIVE параметр `mux.concurrency` теперь рандомизируется на сессию (было фиксированное 8).
+
+### Привязка к интерфейсу / IP (для продвинутых)
+- Опциональная привязка исходящего соединения к интерфейсу или IPv4-адресу: `bind_interface` / `inet4_bind_address` для sing-box, `sendThrough` для Xray. По умолчанию выключено; спрятано в разделе «для продвинутых» с предупреждением (привязка к интерфейсу ломается при переходе Wi-Fi↔LTE). Опечатка в IP ловится при сохранении, а не падением ядра.
 
 ## Проверено
-- `cargo test --lib` — 79 тестов, 0 падений; `tsc` — 0 ошибок.
-- `sing-box check` на сгенерированных конфигах (proxy/TUN, RU+LAN, per-app, strict, IPv6) — OK.
+- `cargo test --lib` — 87 тестов, 0 падений; `tsc` — 0 ошибок.
+- Сгенерированные конфиги с mux+bind проходят `sing-box check` и `xray run -test`. Без новых опций конфиг прежний (байт-в-байт).
 
 ## Не затронуто
-Протоколы, режимы proxy/TUN, совместимость с другим VPN (OpenVPN), статистика. Android использует TUN и защищённые паролем шимы — порты там оставлены фиксированными.
+Существующие профили и маршрутизация работают как раньше (все новые опции выключены по умолчанию). TUIC не мультиплексируется (QUIC) — sing-box это отвергает.
 
 ---
 
 ## English
 
-### Full tunnel without client split
-- New **"All traffic through the tunnel (no client split)"** toggle (Routing). When on, all client traffic goes through the VPN and RU bypass / per-app split are disabled. This removes the "one user, two IPs" fingerprint (browser via VPN + RU app direct).
-- LAN (RFC1918 / 100.64/10 / 169.254/16) stays **native** so routers, printers and RDP keep working. RU/per-app split, if needed, is better done server-side (cascade).
+### Edit TLS params in the form
+- For imported **VLESS / Trojan / VMess / TUIC** profiles you can now change **SNI, TLS fingerprint (uTLS)** and `insecure` in the UI — no re-import needed. Useful to fix a Reality masquerade SNI or fingerprint.
+- All other profile fields (transport, Reality keys, flow, XHTTP path, etc.) are preserved.
 
-### IPv6 leak protection (Windows and Android)
-- In TUN mode IPv6 is now **captured into the tunnel** and leftover IPv6 is dropped by a `::/0 → reject` rule (emitted last so LAN-IPv6 and shim anti-loop are unaffected). Previously, on IPv6 networks, some traffic could escape the VPN.
-- Capture activates only when a **real IPv6 route** exists (Windows via `route print -6`); on IPv4-only networks behaviour is unchanged. macOS already tunnels IPv6.
+### Warning about DNS outside the tunnel
+- New **"DNS only over an encrypted channel"** flag (on by default) and a warning in Routing when DNS leaves the tunnel: RU bypass, "only selected apps" mode, or other-VPN (OpenVPN) compatibility. The DNS mechanism itself is unchanged — this is transparency about the trade-off.
 
-### Random local ports
-- Local ports (system-proxy/mixed, Clash API, shims) are now chosen **randomly per connection** (range 20000–60000) instead of fixed 2080/9090/2081/2082. A same-machine process can no longer rely on a known port.
-- A stale system proxy left by a crash is cleared on the next start: from the saved session port, or — if the file is missing — via a loopback heuristic (only a 127.0.0.1 proxy is cleared; foreign proxies are never touched).
+### Multiplexing (opt-in)
+- **smux multiplexing** for Trojan/VLESS/VMess with **random** `max_connections`/`min_streams` and padding. Off by default.
+- XDRIVE `mux.concurrency` is now randomized per session (was fixed 8).
+
+### Interface / IP binding (advanced)
+- Optional outbound source binding to an interface or IPv4 address: `bind_interface` / `inet4_bind_address` for sing-box, `sendThrough` for Xray. Off by default; hidden under "advanced" with a Wi-Fi↔LTE warning. A bad IP is rejected on save instead of crashing the core.
 
 ### Verified
-- `cargo test --lib` — 79 tests, 0 failures; `tsc` — 0 errors.
-- `sing-box check` on generated configs (proxy/TUN, RU+LAN, per-app, strict, IPv6) — OK.
+- `cargo test --lib` — 87 tests, 0 failures; `tsc` — 0 errors.
+- Generated mux+bind configs pass `sing-box check` and `xray run -test`. With no new options the config is unchanged (byte-for-byte).
 
 ### Unchanged
-Protocols, proxy/TUN modes, other-VPN (OpenVPN) compatibility, statistics. Android uses TUN with password-protected shims — its shim ports stay fixed.
+Existing profiles and routing behave as before (all new options are off by default). TUIC is not multiplexed (QUIC) — sing-box rejects it.
