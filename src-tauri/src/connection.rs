@@ -130,7 +130,9 @@ pub struct Connection(pub Mutex<ConnState>);
 #[cfg(target_os = "windows")]
 fn terminate_windows_process(pid: u32, name: &str) -> Result<(), String> {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+        },
         System::Threading::{
             OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
             PROCESS_TERMINATE,
@@ -152,8 +154,16 @@ fn terminate_windows_process(pid: u32, name: &str) -> Result<(), String> {
         && unsafe { TerminateProcess(handle, 1) } == 0
     {
         let code = unsafe { GetLastError() };
+        // Другой обработчик мог завершить процесс после первой проверки.
+        // Windows возвращает ACCESS_DENIED для уже завершённого процесса.
+        let exited = code == ERROR_ACCESS_DENIED
+            && unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) } == WAIT_OBJECT_0;
         unsafe { CloseHandle(handle) };
-        return Err(format!("не удалось завершить {name} (код {code})"));
+        return if exited {
+            Ok(())
+        } else {
+            Err(format!("не удалось завершить {name} (код {code})"))
+        };
     }
     let result = unsafe { WaitForSingleObject(handle, WAIT_TIMEOUT_MS) };
     unsafe { CloseHandle(handle) };
@@ -1622,7 +1632,11 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
         if let Some(ip) = ip {
             exclude_endpoint_from_tun(&mut cfg, &[*ip]);
         }
-        config::force_tcp_proxy(&mut cfg);
+        // XHTTP-шим умеет UDP (SOCKS udp:true -> VLESS XUDP); TCP-ограничение
+        // нужно только XDRIVE, чей SOCKS inbound UDP не принимает.
+        if xdrive {
+            config::force_tcp_proxy(&mut cfg);
+        }
     }
     // XDRIVE: IP endpoint исключить нельзя — внешний канал шима это API
     // хранилища с динамическими адресами. Уводим мимо TUN по имени процесса

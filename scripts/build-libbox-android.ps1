@@ -11,7 +11,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$version = "1.14.4"
+$version = "1.14.10"
 $sourceDir = Join-Path $ToolRoot "sing-box-$version"
 $goExe = Join-Path $ToolRoot "go\bin\go.exe"
 $goPath = Join-Path $ToolRoot "gopath"
@@ -31,30 +31,16 @@ if (-not (Test-Path -LiteralPath $ndkDir)) {
 }
 
 if (Test-Path -LiteralPath (Join-Path $sourceDir ".git")) {
-  $currentBranch = (& git -C $sourceDir rev-parse --abbrev-ref HEAD 2>$null)
-  if ($currentBranch -ne "unigate/udp-masque") {
-    Write-Host "Кэш исходников sing-box не из нашей ветки ($currentBranch) — переклонирую."
+  $cachedTag = (& git -C $sourceDir describe --tags --exact-match 2>$null)
+  if ($cachedTag -ne "v$version") {
+    Write-Host "Кэш исходников sing-box не на теге v$version ($cachedTag) — переклонирую."
     Remove-Item $sourceDir -Recurse -Force
-  } else {
-    # Ветка та же, но клон мог устареть: подтягиваем последний коммит,
-    # иначе локальная сборка тихо использует старый libbox.
-    Write-Host "Обновляю исходники sing-box до origin/unigate/udp-masque"
-    git -C $sourceDir fetch --depth 1 origin unigate/udp-masque
-    if ($LASTEXITCODE -ne 0) {
-      throw "Failed to fetch sing-box unigate/udp-masque"
-    }
-    git -C $sourceDir reset --hard FETCH_HEAD | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      throw "Failed to reset sing-box to origin/unigate/udp-masque"
-    }
   }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $sourceDir ".git"))) {
-  # Форк с CONNECT-UDP (RFC 9298). Апстрим v1.14.4 этого не умеет;
-  # когда выйдет sing-box 1.15 с MASQUE, верни клон на SagerNet.
-  git clone --branch "unigate/udp-masque" --depth 1 https://github.com/TblP/sing-box.git $sourceDir
+  git clone --branch "v$version" --depth 1 https://github.com/SagerNet/sing-box.git $sourceDir
   if ($LASTEXITCODE -ne 0) {
-    throw "Failed to download sing-box unigate/udp-masque"
+    throw "Failed to download sing-box v$version"
   }
 }
 
@@ -106,7 +92,7 @@ $previousCgoLdflagsAllow = [Environment]::GetEnvironmentVariable("CGO_LDFLAGS_AL
 $env:CGO_LDFLAGS_ALLOW = '-l:libcronet\.a'
 $tags = @(
   "with_gvisor", "with_quic", "with_wireguard", "with_utls",
-  "with_naive_outbound", "with_clash_api", "badlinkname", "tfogo_checklinkname0",
+  "with_naive_outbound", "with_clash_api", "http2legacy", "badlinkname", "tfogo_checklinkname0",
   "with_tailscale", "ts_omit_logtail", "ts_omit_ssh", "ts_omit_drive",
   "ts_omit_taildrop", "ts_omit_webclient", "ts_omit_doctor", "ts_omit_capture",
   "ts_omit_kube", "ts_omit_aws", "ts_omit_synology", "ts_omit_bird"

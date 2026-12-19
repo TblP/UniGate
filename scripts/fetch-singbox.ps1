@@ -9,7 +9,7 @@
   macOS/Linux-варианты появятся вместе с поддержкой этих ОС (Phase 10).
 #>
 param(
-  [string]$Version = "1.14.4",
+  [string]$Version = "1.14.10",
   [string]$Triple  = "x86_64-pc-windows-msvc"
 )
 
@@ -19,41 +19,39 @@ $binDir  = Join-Path $root "src-tauri\binaries"
 $dest    = Join-Path $binDir "sing-box-$Triple.exe"
 $cronetDest = Join-Path $binDir "libcronet.dll"
 
-# Патченный sidecar с CONNECT-UDP (RFC 9298) поверх HTTP/3. В апстримном
-# релизе SagerNet этого нет, поэтому берём сборку из форка TblP/sing-box
-# (ветка unigate/udp-masque). Когда выйдет sing-box 1.15 с MASQUE в апстриме,
-# эти ассеты и штамп можно убрать, вернувшись на релизы SagerNet.
-# Обновляя sidecar: собери новый zip, залей в релиз, поменяй Tag/Asset/Sha256.
-$distTag      = "singbox-1.14.4-masque.3"
-$distAsset    = "sing-box-$Version-masque.3-windows-amd64.zip"
-$distSha256   = "34B5E116D08B6ADD0B5AFEB6B7214DF84931397714436AA87E5C819966142717"
-$distUrl      = "https://github.com/TblP/sing-box/releases/download/$distTag/$distAsset"
-$distStamp    = Join-Path $binDir ".singbox-windows-dist"
-
+# Официальная сборка SagerNet/sing-box. В zip также лежит libcronet.dll
+# (нужна naïve-outbound'у с cronet) — кладём её рядом с sidecar.
 $downloadSingBox = $true
-if ((Test-Path $dest) -and (Test-Path $cronetDest) -and (Test-Path $distStamp)) {
-  $installed = (Get-Content -LiteralPath $distStamp -Raw).Trim()
+if ((Test-Path $dest) -and (Test-Path $cronetDest)) {
   $existing = & $dest version 2>$null | Select-Object -First 1
-  Write-Host "sing-box уже на месте: $existing (dist: $installed)"
-  if ($existing -eq "sing-box version $Version" -and $installed -eq $distTag) {
+  Write-Host "sing-box уже на месте: $existing"
+  if ($existing -eq "sing-box version $Version") {
     $downloadSingBox = $false
   } else {
-    Write-Host "Дистрибутив отличается от $distTag — перекачиваю."
+    Write-Host "Версия отличается от $Version — перекачиваю."
   }
 }
 
 if ($downloadSingBox) {
-  $tmp   = Join-Path $env:TEMP $distAsset
-  $ext   = Join-Path $env:TEMP "singbox_ext_$distTag"
-  $actualSha256 = $null
+  $asset = "sing-box-$Version-windows-amd64.zip"
+  $url   = "https://github.com/SagerNet/sing-box/releases/download/v$Version/$asset"
+  $tmp   = Join-Path $env:TEMP $asset
+  $ext   = Join-Path $env:TEMP "singbox_ext_$Version"
+  # Контрольная сумма закреплена для текущей версии; при обновлении Version
+  # пересчитай SHA256 нового zip (или оставь пустым, чтобы не проверять).
+  $expectedSha256 = ""
+  if ($Version -eq "1.14.10") {
+    $expectedSha256 = "D7511909646E200C4E37CA518755D9C111D890EB41DB7314E88C92C5F8005A77"
+  }
 
-  Write-Host "Скачиваю $distUrl"
-  Invoke-WebRequest -Uri $distUrl -OutFile $tmp -Headers @{ "User-Agent" = "UniGate" }
-
-  $actualSha256 = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
-  if ($actualSha256 -ne $distSha256) {
-    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-    throw "sing-box zip SHA256 mismatch: expected $distSha256, got $actualSha256"
+  Write-Host "Скачиваю $url"
+  Invoke-WebRequest -Uri $url -OutFile $tmp -Headers @{ "User-Agent" = "UniGate" }
+  if ($expectedSha256) {
+    $actualSha256 = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+    if ($actualSha256 -ne $expectedSha256) {
+      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+      throw "sing-box zip SHA256 mismatch: expected $expectedSha256, got $actualSha256"
+    }
   }
 
   if (Test-Path $ext) { Remove-Item $ext -Recurse -Force }
@@ -67,7 +65,6 @@ if ($downloadSingBox) {
   New-Item -ItemType Directory -Force -Path $binDir | Out-Null
   Copy-Item $exe.FullName $dest -Force
   Copy-Item -LiteralPath $cronet -Destination $cronetDest -Force
-  Set-Content -LiteralPath $distStamp -Value $distTag -NoNewline
   Remove-Item $tmp, $ext -Recurse -Force
 
   Write-Host "Готово: $dest"

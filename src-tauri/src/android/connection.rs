@@ -321,7 +321,9 @@ pub async fn connect(app: AppHandle, profile_id: String) -> Result<ConnectionSta
         true,
         TunStack::Gvisor,
     );
-    if xray_config.is_some() {
+    // XDRIVE-шим поднимает SOCKS без UDP — ограничиваем proxy-outbound TCP.
+    // XHTTP-шим умеет UDP (SOCKS udp:true -> VLESS XUDP), резать его не нужно.
+    if profile.outbound.uses_xdrive() {
         config::force_tcp_proxy(&mut config);
     }
     if profile.outbound.uses_xdrive() {

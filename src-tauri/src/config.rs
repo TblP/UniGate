@@ -696,7 +696,7 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             apply_bind(&mut v, bind.as_ref());
             v
         }
-        Outbound::Naive { server, port, username, password, udp_over_http3 } => json!({
+        Outbound::Naive { server, port, username, password } => json!({
             "type": "naive",
             "tag": "proxy",
             "server": server,
@@ -705,8 +705,7 @@ fn outbound_to_json(outbound: &Outbound) -> Value {
             "password": password,
             // Без uTLS: sing-box отвергает `utls` на naive-outbound (HTTP/2
             // CONNECT поверх Chromium-совместимого TLS-стека).
-            "tls": { "enabled": true },
-            "udp_over_http3": *udp_over_http3
+            "tls": { "enabled": true }
         }),
         Outbound::Tuic {
             server,
@@ -906,18 +905,22 @@ pub fn xray_xhttp(outbound: &Outbound, local_port: u16) -> Result<Value, String>
         "streamSettings": stream
     });
     apply_xray_send_through(&mut proxy, bind.as_ref());
+    // SOCKS inbound с UDP: VLESS-исходящий Xray сам упаковывает UDP в XUDP
+    // (cone включён по умолчанию), поэтому mux.cool не нужен — с XHTTP он
+    // несовместим. Сервер Xray принимает XUDP без дополнительных настроек.
     Ok(json!({
         "log": { "loglevel": "warning", "access": "none" },
         "inbounds": [{
             "listen": "127.0.0.1", "port": local_port, "protocol": "socks",
-            "settings": { "auth": "noauth", "udp": false }
+            "settings": { "auth": "noauth", "udp": true }
         }],
         "outbounds": [proxy]
     }))
 }
 
-/// Xray-шим XHTTP поднимает SOCKS без UDP: proxy-outbound sing-box
+/// XDRIVE-шим Xray поднимает SOCKS без UDP: proxy-outbound sing-box
 /// ограничиваем TCP, иначе UDP-сессии уходили бы в шим и висели.
+/// XHTTP-шиму это не нужно — там SOCKS принимает UDP (VLESS XUDP).
 pub fn force_tcp_proxy(config: &mut Value) {
     if let Some(proxy) = config["outbounds"]
         .as_array_mut()
@@ -953,7 +956,7 @@ pub fn xray_xhttp_tun_shim(
     cfg["inbounds"][0]["settings"] = json!({
         "auth": "password",
         "accounts": [{ "user": "unigate", "pass": password }],
-        "udp": false
+        "udp": true
     });
     Ok(cfg)
 }
@@ -1175,6 +1178,70 @@ mod tests {
             "sing-box check failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Полноценная проверка TUN-схем ядром (sing-box check): plain,
+    /// RU+LAN+per-app, strict/IPv6, system-стек.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "требует sing-box в src-tauri/binaries (fetch-singbox.ps1)"]
+    fn generated_tun_configs_pass_singbox_check() {
+        let binaries = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        let exe = binaries.join("sing-box-x86_64-pc-windows-msvc.exe");
+        assert!(exe.exists(), "бинарник sing-box не найден: {}", exe.display());
+        let geoip_path = binaries.join("geoip-ru.srs");
+        assert!(geoip_path.exists(), "нет geoip-ru.srs: {}", geoip_path.display());
+        let geoip = geoip_path.to_string_lossy().into_owned();
+        let bootstrap: Vec<std::net::IpAddr> = vec!["1.2.3.4".parse().unwrap()];
+
+        let full_tunnel = Routing {
+            bypass_lan: true,
+            vpn_compatibility: true,
+            bypass_ru: true,
+            strict: false,
+            app_mode: AppMode::Only,
+            only_apps: vec!["telegram.exe".into()],
+            except_apps: vec![],
+            ..Routing::default()
+        };
+        let strict = Routing {
+            bypass_lan: true,
+            bypass_ru: true,
+            strict: true,
+            ..Routing::default()
+        };
+        let cases = [
+            ("plain", Routing::default(), false, TunStack::Gvisor),
+            ("full", full_tunnel, true, TunStack::Gvisor),
+            ("strict", strict, false, TunStack::System),
+        ];
+        for (name, routing, tun_ipv6, stack) in cases {
+            let cfg = generate(
+                &socks_profile(),
+                Mode::Tun,
+                2080,
+                &routing,
+                Some(&geoip),
+                &bootstrap,
+                tun_ipv6,
+                stack,
+            );
+            let path = std::env::temp_dir().join(format!("unigate-tun-{name}.json"));
+            std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            let output = std::process::Command::new(&exe)
+                .arg("check")
+                .arg("-c")
+                .arg(&path)
+                .output()
+                .expect("запуск sing-box check");
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                output.status.success(),
+                "sing-box check ({name}) failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
@@ -1923,6 +1990,27 @@ mod tests {
         assert_eq!(stream["tlsSettings"]["serverName"], "ex.com");
         assert_eq!(stream["tlsSettings"]["fingerprint"], "chrome");
         assert!(stream.get("realitySettings").is_none());
+    }
+
+    /// UDP через VLESS+XHTTP: SOCKS inbound (proxy и TUN-шим) принимает UDP,
+    /// Xray сам упаковывает его в XUDP; mux.cool с XHTTP не включаем.
+    #[test]
+    fn xray_xhttp_enables_udp_without_mux() {
+        let cfg = xray_xhttp(&xhttp_outbound(), 2080).unwrap();
+        assert_eq!(cfg["inbounds"][0]["settings"]["udp"], true);
+        assert!(cfg["outbounds"][0].get("mux").is_none(), "mux.cool несовместим с XHTTP");
+        assert!(cfg["outbounds"][0]["settings"].get("multiplex").is_none());
+
+        let shim = xray_xhttp_tun_shim(
+            &xhttp_outbound_with(true),
+            2081,
+            "192.0.2.1".parse().unwrap(),
+            "test-secret",
+        )
+        .unwrap();
+        assert_eq!(shim["inbounds"][0]["settings"]["udp"], true);
+        assert_eq!(shim["inbounds"][0]["settings"]["auth"], "password");
+        assert!(shim["outbounds"][0].get("mux").is_none());
     }
 
     /// B7: TUN-шим Reality-профиля не дописывает `tlsSettings` (иначе

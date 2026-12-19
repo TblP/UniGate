@@ -265,7 +265,7 @@ npm run tauri build              # production-сборка (Windows → MSI + NS
 
 ## Зафиксированные версии
 
-- **sing-box: v1.14.0** (Windows amd64). Скрипт загрузки: [scripts/fetch-singbox.ps1](scripts/fetch-singbox.ps1). Бинарник лежит в `src-tauri/binaries/sing-box-<target-triple>.exe`, **в git не коммитится** (gitignore) — тянется скриптом. При апгрейде версии сверять схему конфига.
+- **sing-box: v1.14.10** (официальный релиз SagerNet; кастомный форк TblP/sing-box с NaiveProxy CONNECT-UDP больше не используется) (Windows amd64). Скрипт загрузки: [scripts/fetch-singbox.ps1](scripts/fetch-singbox.ps1). Бинарник лежит в `src-tauri/binaries/sing-box-<target-triple>.exe`, **в git не коммитится** (gitignore) — тянется скриптом. При апгрейде версии сверять схему конфига.
 - **awg-shim** (свой, [awg-shim/](awg-shim/)): Go 1.26 + `amneziawg-go v0.2.19` (master; НЕ v1.0.4 — см. находки 7c) + gvisor go-ветка. Собирается [scripts/build-awg-shim.ps1](scripts/build-awg-shim.ps1) в `binaries/awg-shim-x86_64-pc-windows-msvc.exe`. Портативный Go для сборки — `%LOCALAPPDATA%\unigate-tools\go`.
 - **wintun: v0.14.1** (amd64) — `src-tauri/binaries/wintun.dll`, в git не коммитится.
 - **AmneziaWG-движок: amneziawg-windows-client v2.0.1** — `amneziawg.exe` (9 МБ, форк wireguard.exe) + `awg.exe`, извлекаются из MSI (`msiexec /a`), кладутся в `src-tauri/binaries/`, в git не коммитятся. Модель как у WireGuard: `amneziawg.exe /installtunnelservice <.conf>` поднимает тоннель Windows-сервисом (TUN+IP+роуты+DNS+обфускация — всё внутри), `/uninstalltunnelservice <name>` снимает. Нужен админ (есть из 7a).

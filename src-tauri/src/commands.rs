@@ -86,7 +86,7 @@ pub async fn singbox_version(app: tauri::AppHandle) -> Result<String, String> {
 #[cfg(mobile)]
 pub async fn singbox_version(_app: tauri::AppHandle) -> Result<String, String> {
     // Версия libbox пинится в scripts/build-libbox-android.ps1 — держим синхронно.
-    Ok("sing-box 1.14.4 (Android libbox)".into())
+    Ok("sing-box 1.14.10 (Android libbox)".into())
 }
 
 /// Возвращает текущие настройки (или значения по умолчанию, если файла нет).

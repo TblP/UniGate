@@ -5,14 +5,9 @@
 #   bash scripts/fetch-singbox.sh
 #
 # amneziawg/wintun — только Windows (см. fetch-singbox.ps1).
-#
-# macOS/Windows берут патченный sing-box из форка TblP/sing-box
-# (ветка unigate/udp-masque): CONNECT-UDP (RFC 9298) поверх HTTP/3.
-# В апстриме 1.14.4 этого нет. Когда выйдет sing-box 1.15 с MASQUE,
-# верни URL на SagerNet и удали штампы/константы ниже.
 set -euo pipefail
 
-SINGBOX_VERSION="1.14.4"
+SINGBOX_VERSION="1.14.10"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_DIR="$ROOT/src-tauri/binaries"
 mkdir -p "$BIN_DIR"
@@ -40,25 +35,17 @@ fi
 
 dest="$BIN_DIR/sing-box-${triple}"
 
-# Патченный дистрибутив форка. macOS arm64 собирается в CI с cgo
-# (libcronet.a линкуется статически), поэтому libcronet.dylib не нужен.
-dist_tag=""
-dist_sha256=""
-case "${sb_os}/${sb_arch}" in
-  darwin/arm64)
-    dist_tag="singbox-1.14.4-masque.3"
-    dist_sha256="213d94c872a415ef2601df66907e4668009502fb72454c41617b50c50d62e352"
+# Контрольная сумма закреплена для текущей версии; при обновлении
+# SINGBOX_VERSION пересчитай SHA256 нового архива (или оставь пустым).
+expected_sha256=""
+case "${SINGBOX_VERSION}/${sb_os}/${sb_arch}" in
+  1.14.10/darwin/arm64)
+    expected_sha256="6a50c4b429911288d4a204d26d17030f113bd2158d0aa4493960baba52740675"
     ;;
 esac
-stamp="$BIN_DIR/.singbox-${sb_os}-dist"
 
 need_download=1
-if [ -n "$dist_tag" ]; then
-  if [ -f "$dest" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$dist_tag" ]; then
-    echo "sing-box уже на месте: $("$dest" version 2>/dev/null | head -1 || true) (dist: $dist_tag)"
-    need_download=0
-  fi
-elif [ -f "$dest" ]; then
+if [ -f "$dest" ]; then
   existing="$("$dest" version 2>/dev/null | head -1 || true)"
   echo "sing-box уже на месте: $existing"
   case "$existing" in
@@ -68,21 +55,16 @@ elif [ -f "$dest" ]; then
 fi
 
 if [ "$need_download" = 1 ]; then
-  if [ -n "$dist_tag" ]; then
-    asset="sing-box-${SINGBOX_VERSION}-masque.3-${sb_os}-${sb_arch}.tar.gz"
-    url="https://github.com/TblP/sing-box/releases/download/${dist_tag}/${asset}"
-  else
-    asset="sing-box-${SINGBOX_VERSION}-${sb_os}-${sb_arch}.tar.gz"
-    url="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${asset}"
-  fi
+  asset="sing-box-${SINGBOX_VERSION}-${sb_os}-${sb_arch}.tar.gz"
+  url="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${asset}"
   tmp="$(mktemp -d)"
   echo "Скачиваю $url"
   curl -fsSL "$url" -o "$tmp/sb.tar.gz"
-  if [ -n "$dist_sha256" ]; then
+  if [ -n "$expected_sha256" ]; then
     actual="$(shasum -a 256 "$tmp/sb.tar.gz" | awk '{print $1}' | tr 'A-F' 'a-f')"
-    if [ "$actual" != "$dist_sha256" ]; then
+    if [ "$actual" != "$expected_sha256" ]; then
       rm -rf "$tmp"
-      echo "sing-box SHA256 не совпал: ожидался $dist_sha256, получен $actual" >&2
+      echo "sing-box SHA256 не совпал: ожидался $expected_sha256, получен $actual" >&2
       exit 1
     fi
   fi
@@ -94,9 +76,6 @@ if [ "$need_download" = 1 ]; then
   cp "$exe" "$dest"
   chmod +x "$dest"
   rm -rf "$tmp"
-  if [ -n "$dist_tag" ]; then
-    echo "$dist_tag" > "$stamp"
-  fi
   echo "Готово: $dest"
   "$dest" version | head -1
 fi
